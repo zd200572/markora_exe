@@ -242,6 +242,24 @@ export async function takeStartupDocuments(): Promise<OpenedDocument[]> {
   return startupDocumentsPromise
 }
 
+// 外部打开请求在前端就绪前由 Python 端暂存，这里主动取走（消耗型，重复调用返回空数组）
+export async function takePendingDocuments(): Promise<OpenedDocument[]> {
+  if (isTauri()) return []
+  if (!isDesktop()) return []
+  await whenPyWebViewReady()
+  const w = window as any
+  const api = w.pywebview?.api
+  if (api && typeof api.take_pending_documents === 'function') {
+    try {
+      const docs = await api.take_pending_documents()
+      if (Array.isArray(docs)) return docs.filter((doc) => doc && doc.path)
+    } catch (e) {
+      console.error('take_pending_documents failed', e)
+    }
+  }
+  return []
+}
+
 export async function onNativeDocumentOpened(handler: (document: OpenedDocument) => void): Promise<UnlistenFn> {
   if (isDesktop() && !isTauri()) {
     const fn = (doc: OpenedDocument) => {

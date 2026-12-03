@@ -9,7 +9,7 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { buildFileTree, classifyExternalChange, createNote, displayDate, flattenTree, getOutline, getWordCount, isFileDirty, noteFromFile, titleFromPath, type Note, WELCOME_NOTE } from './model'
-import { clearNativeDraft, exportHtmlFile, isDesktop, loadNativeDraft, onMenuAction, onNativeCloseRequested, onNativeDocumentOpened, onToast, openNativeDocument, openNativeWorkspace, openExportInBrowser, quitNativeApp, readExternalDocument, readNativeWorkspaceDocument, refreshNativeWorkspace, revealNativeDocument, saveNativeDocument, saveNativeDraft, startWindowDrag, syncThemeMenu, takeStartupDocuments, type OpenedDocument, type Workspace } from './native'
+import { clearNativeDraft, exportHtmlFile, isDesktop, loadNativeDraft, onMenuAction, onNativeCloseRequested, onNativeDocumentOpened, onToast, openNativeDocument, openNativeWorkspace, openExportInBrowser, quitNativeApp, readExternalDocument, readNativeWorkspaceDocument, refreshNativeWorkspace, revealNativeDocument, saveNativeDocument, saveNativeDraft, startWindowDrag, syncThemeMenu, takePendingDocuments, takeStartupDocuments, type OpenedDocument, type Workspace } from './native'
 import { commitMarkdownSourceEdit, createEditorExtensions, getEditorOutline, isEditorUsable } from './editor'
 
 class ErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
@@ -386,6 +386,11 @@ function App() {
       if (isFileDirty(existing) && !window.confirm(`“${existing.title}”有未保存修改。要放弃修改并从磁盘重新载入吗？`)) {
         setActiveId(existing.id)
         return false
+      }
+      // 同一个文件可能同时通过实时推送和队列到达：内容一致时只切换标签，避免重复载入
+      if (!isFileDirty(existing) && existing.markdown === opened.contents) {
+        setActiveId(existing.id)
+        return true
       }
       const next = current.map((note) => note.id === existing.id
         ? { ...note, title: opened.title, markdown: opened.contents, diskMarkdown: opened.contents, updatedAt: Date.now() }
@@ -1043,13 +1048,34 @@ ${html}
     let disposed = false
     let stopListening: (() => void) | undefined
     let stopCloseListener: (() => void) | undefined
-    void onNativeDocumentOpened((document) => acceptOpenedDocument(document)).then((unlisten) => {
-      if (disposed) unlisten()
-      else stopListening = unlisten
-    })
-    void takeStartupDocuments().then((documents) => {
-      if (!disposed) documents.forEach(acceptOpenedDocument)
-    })
+    let pendingRetryTimer: number | undefined
+
+    void (async () => {
+      // 顺序很重要：先注册实时推送入口，再取启动文档与暂存队列，
+      // 这样后端在这期间推来的文件不会因为“还没有接收方”而丢失。
+      const unlisten = await onNativeDocumentOpened((document) => acceptOpenedDocument(document))
+      if (disposed) {
+        unlisten()
+        return
+      }
+      stopListening = unlisten
+
+      const startupDocuments = await takeStartupDocuments()
+      if (disposed) return
+      startupDocuments.forEach(acceptOpenedDocument)
+
+      const queuedDocuments = await takePendingDocuments()
+      if (disposed) return
+      queuedDocuments.forEach(acceptOpenedDocument)
+
+      // 兜底：极少数情况下后端在取队列之后才完成入队
+      pendingRetryTimer = window.setTimeout(() => {
+        void takePendingDocuments().then((documents) => {
+          if (!disposed) documents.forEach(acceptOpenedDocument)
+        })
+      }, 1500)
+    })()
+
     void onNativeCloseRequested(() => {
       if (!notesRef.current.some(isFileDirty)) return true
       setCloseConfirmationOpen(true)
@@ -1060,6 +1086,7 @@ ${html}
     })
     return () => {
       disposed = true
+      if (pendingRetryTimer) window.clearTimeout(pendingRetryTimer)
       stopListening?.()
       stopCloseListener?.()
     }

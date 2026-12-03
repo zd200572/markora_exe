@@ -13,6 +13,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import http.server
 import socketserver
 import webview
@@ -55,6 +56,31 @@ def resolve_dist() -> str:
     if not os.path.isdir(dist):
         raise SystemExit(f"dist not found: {dist}")
     return dist
+
+
+def write_instance_port(port: int):
+    try:
+        with open(INSTANCE_PORT_FILE, "w", encoding="ascii") as f:
+            f.write(str(port))
+    except Exception:
+        pass
+
+
+def remove_instance_port(port: int):
+    """Remove the instance port file only when it still points at this instance.
+
+    Two instances can coexist after a failed IPC handoff; a stale process must not
+    delete the port file that the live instance published.
+    """
+    try:
+        if not os.path.isfile(INSTANCE_PORT_FILE):
+            return
+        with open(INSTANCE_PORT_FILE, "r", encoding="ascii") as f:
+            owner = f.read().strip()
+        if owner == str(port):
+            os.remove(INSTANCE_PORT_FILE)
+    except Exception:
+        pass
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -101,24 +127,36 @@ def try_send_to_running_instance(file_path: str | None) -> bool:
 
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.settimeout(0.8)
+            # 对端要先读文件、再尝试推送到前端，留足处理时间
+            s.settimeout(2.5)
             s.connect(("127.0.0.1", port))
             msg = json.dumps({"action": "open", "path": file_path}) + "\n"
             s.sendall(msg.encode("utf-8"))
-            resp = s.recv(1024)
-            if resp.strip() == b"OK":
+            resp = b""
+            while not resp.endswith(b"\n") and len(resp) < 1024:
+                chunk = s.recv(256)
+                if not chunk:
+                    break
+                resp += chunk
+            # 只有对端确认“文件已读入并已推送/入队”才算成功
+            if resp.strip().startswith(b"OK"):
                 return True
+            return False
     except Exception:
+        # 连不上通常意味着旧实例已经退出，清掉失效的端口文件
         try:
             os.remove(INSTANCE_PORT_FILE)
         except Exception:
             pass
         return False
-    return False
 
 
 def start_ipc_server(on_open_file) -> int:
-    """Start local socket server to listen for commands from second instances."""
+    """Start local socket server to listen for commands from second instances.
+
+    `on_open_file(path)` returns `(ok, message)`. The reply is only sent after the
+    handler has finished, so a second instance never sees a false success.
+    """
     ipc_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     ipc_sock.bind(("127.0.0.1", 0))
     ipc_sock.listen(5)
@@ -129,23 +167,33 @@ def start_ipc_server(on_open_file) -> int:
             try:
                 conn, _ = ipc_sock.accept()
                 with conn:
-                    conn.settimeout(2.0)
+                    conn.settimeout(3.0)
                     data = b""
                     while not data.endswith(b"\n") and len(data) < 65536:
                         chunk = conn.recv(1024)
                         if not chunk:
                             break
                         data += chunk
-                    if data:
+                    if not data:
+                        continue
+                    try:
                         req = json.loads(data.decode("utf-8").strip())
-                        if req.get("action") == "open":
-                            conn.sendall(b"OK\n")
-                            on_open_file(req.get("path"))
+                    except Exception:
+                        conn.sendall(b"ERR:bad request\n")
+                        continue
+                    if req.get("action") != "open":
+                        conn.sendall(b"ERR:unknown action\n")
+                        continue
+                    ok, message = on_open_file(req.get("path"))
+                    # 带上具体状态，便于区分“已实时推送”与“已入队等待前端就绪”
+                    reply = f"OK:{message}" if ok else f"ERR:{message}"
+                    conn.sendall((reply + "\n").encode("utf-8"))
             except Exception:
                 continue
 
     threading.Thread(target=loop, daemon=True).start()
     return port
+
 
 
 def serve(dist: str) -> tuple[socketserver.TCPServer, int]:
@@ -167,9 +215,68 @@ class DesktopAPI:
     def __init__(self):
         self._window = None
         self._pending_document: str | None = None
+        # 外部打开请求在前端尚未就绪时的暂存队列
+        self._queue_lock = threading.Lock()
+        self._pending_documents: list[dict] = []
 
     def _get_window(self):
         return self._window or webview.active_window()
+
+    def push_document(self, doc: dict) -> bool:
+        """Push a document to the live frontend. Returns False if the page is not ready."""
+        win = self._window
+        if not win:
+            return False
+        script = (
+            "(function(){"
+            "  if (typeof window.__markoraOpenFile !== 'function') return false;"
+            f"  try {{ window.__markoraOpenFile({json.dumps(doc)}); return true; }}"
+            "  catch (e) { return false; }"
+            "})()"
+        )
+        try:
+            return win.evaluate_js(script) is True
+        except Exception:
+            return False
+
+    def push_document_with_retry(self, doc: dict, attempts: int = 3, per_try_timeout: float = 0.5) -> bool:
+        """Try to push a document, but never block the IPC thread for long.
+
+        pywebview 的 evaluate_js 在页面尚未加载完成时会一直等回调，没有超时；
+        这里放到独立线程里跑并限时等待，超时就当作“前端未就绪”，交给队列兜底。
+        """
+        for index in range(attempts):
+            outcome: dict[str, bool] = {}
+
+            def worker():
+                try:
+                    outcome["ok"] = self.push_document(doc)
+                except Exception:
+                    outcome["ok"] = False
+
+            thread = threading.Thread(target=worker, daemon=True)
+            thread.start()
+            thread.join(per_try_timeout)
+            if outcome.get("ok"):
+                return True
+            if index < attempts - 1:
+                time.sleep(0.1)
+        return False
+
+    def queue_document(self, doc: dict):
+        """Hold a document until the frontend asks for it (same path replaces the old entry)."""
+        with self._queue_lock:
+            self._pending_documents = [
+                item for item in self._pending_documents if item.get("path") != doc.get("path")
+            ]
+            self._pending_documents.append(doc)
+
+    def take_pending_documents(self):
+        """Documents queued while the frontend was still loading; consumed on read."""
+        with self._queue_lock:
+            docs = self._pending_documents
+            self._pending_documents = []
+        return docs
 
     def save_draft(self, data):
         temp_path = None
@@ -326,39 +433,43 @@ def main() -> int:
     api._pending_document = target_file
 
     def handle_external_open(path: str | None):
+        """Open a document requested by a second instance.
+
+        Returns (ok, message). The IPC reply is only sent after this returns, so the
+        sender never gets a false success. When the page is still loading the document
+        is queued and the frontend picks it up as soon as it is ready.
+        """
         try:
             if api._window:
                 api._window.restore()
                 api._window.show()
         except Exception:
             pass
-        if not path or not os.path.isfile(path):
-            return
+
+        if not path:
+            return True, "focused"
+        if not os.path.isfile(path):
+            return False, "file not found"
+
         contents = _read_file_text(path)
         if contents is None:
-            return
+            return False, "read failed"
+
         title = os.path.splitext(os.path.basename(path))[0]
         doc = {"path": path, "title": title, "contents": contents}
-        try:
-            if api._window:
-                js = f"window.__markoraOpenFile && window.__markoraOpenFile({json.dumps(doc)});"
-                api._window.evaluate_js(js)
-        except Exception:
-            pass
+
+        if api.push_document_with_retry(doc):
+            return True, "opened"
+
+        # 页面还没挂上 __markoraOpenFile（例如刚启动、正在加载）：先入队，避免丢文件
+        api.queue_document(doc)
+        return True, "queued"
 
     ipc_port = start_ipc_server(handle_external_open)
-    try:
-        with open(INSTANCE_PORT_FILE, "w", encoding="ascii") as f:
-            f.write(str(ipc_port))
-    except Exception:
-        pass
+    write_instance_port(ipc_port)
 
     def cleanup():
-        try:
-            if os.path.isfile(INSTANCE_PORT_FILE):
-                os.remove(INSTANCE_PORT_FILE)
-        except Exception:
-            pass
+        remove_instance_port(ipc_port)
 
     atexit.register(cleanup)
 
