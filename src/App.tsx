@@ -11,6 +11,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { buildFileTree, classifyExternalChange, createNote, displayDate, flattenTree, getOutline, getWordCount, isFileDirty, noteFromFile, titleFromPath, type Note, WELCOME_NOTE } from './model'
 import { clearNativeDraft, exportHtmlFile, isDesktop, loadNativeDraft, markFrontendReady, normalizeDocPath, onMenuAction, onNativeCloseRequested, onNativeDocumentOpened, onToast, openNativeDocument, openNativeWorkspace, openExportInBrowser, quitNativeApp, readExternalDocument, readNativeWorkspaceDocument, refreshNativeWorkspace, revealNativeDocument, saveNativeDocument, saveNativeDraft, startWindowDrag, syncThemeMenu, takePendingDocuments, takeStartupDocuments, type OpenedDocument, type Workspace } from './native'
 import { commitMarkdownSourceEdit, createEditorExtensions, getEditorOutline, isEditorUsable } from './editor'
+import { exportStylesFor } from './export-styles'
 
 class ErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
   state: { error: Error | null } = { error: null }
@@ -73,6 +74,7 @@ function App() {
   const [sourceMode, setSourceMode] = useState(false)
   const [search, setSearch] = useState('')
   const [findReplace, setFindReplace] = useState<{ visible: boolean; query: string; replacement: string; caseSensitive: boolean }>({ visible: false, query: '', replacement: '', caseSensitive: false })
+  const [findProgress, setFindProgress] = useState<{ index: number; total: number } | null>(null)
   const [theme, setTheme] = useState(() => localStorage.getItem('typedown.theme') ?? 'auto')
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null)
   const [emojiPicker, setEmojiPicker] = useState(false)
@@ -697,6 +699,7 @@ function App() {
   body { max-width: 100%; margin: 0; padding: 20px; }
   pre { white-space: pre-wrap; word-break: break-all; }
 }
+${exportStylesFor(html)}
 </style>
 <script>
 window.addEventListener('load', function() {
@@ -726,6 +729,7 @@ a { color: #b65b3e; } blockquote { border-left: 3px solid #d7a28f; margin-left: 
 code { background: #f0ede8; padding: .15em .35em; border-radius: 3px; font-family: "DM Mono", monospace; font-size: .85em; }
 pre { background: #2e2c2a; color: #eee; border-radius: 8px; padding: 16px; overflow: auto; }
 pre code { background: none; } img { max-width: 100%; } table { border-collapse: collapse; } th, td { border: 1px solid #ddd; padding: .5em .7em; }
+${exportStylesFor(html)}
 </style>
 </head>
 <body>
@@ -869,30 +873,41 @@ ${html}
 
   function findInDocument() {
     if (!editor || !findReplace.query) return
-    const doc = editor.state.doc
-    let found = false
-    doc.descendants((node, pos) => {
-      if (found) return false
-      if (node.isText) {
-        const text = node.text || ''
-        const searchStr = findReplace.caseSensitive ? text : text.toLowerCase()
-        const queryStr = findReplace.caseSensitive ? findReplace.query : findReplace.query.toLowerCase()
-        const idx = searchStr.indexOf(queryStr)
-        if (idx >= 0) {
-          editor.chain().focus().setTextSelection({ from: pos + idx, to: pos + idx + findReplace.query.length }).run()
-          found = true
-          return false
-        }
+    const { state } = editor
+    const rawQuery = findReplace.query
+    const needle = findReplace.caseSensitive ? rawQuery : rawQuery.toLowerCase()
+    const matches: Array<{ from: number; to: number }> = []
+
+    state.doc.descendants((node, pos) => {
+      if (!node.isText) return true
+      const text = node.text || ''
+      const haystack = findReplace.caseSensitive ? text : text.toLowerCase()
+      let index = haystack.indexOf(needle)
+      while (index >= 0) {
+        matches.push({ from: pos + index, to: pos + index + rawQuery.length })
+        index = haystack.indexOf(needle, index + Math.max(rawQuery.length, 1))
       }
       return true
     })
-    if (found) {
-      const dom = editor.view.domAtPos(editor.state.selection.from).node
-      const el = (dom.nodeType === Node.TEXT_NODE ? dom.parentElement : dom) as HTMLElement | null
-      el?.scrollIntoView({ block: 'center', behavior: 'smooth' })
-    } else {
+
+    if (matches.length === 0) {
+      setFindProgress(null)
       setMessage('未找到匹配内容')
+      return
     }
+
+    // 从当前选区之后继续找，到文档末尾后循环回开头
+    const startAt = state.selection.empty ? state.selection.from : state.selection.to
+    let nextIndex = matches.findIndex((match) => match.from >= startAt)
+    if (nextIndex === -1) nextIndex = 0
+    const target = matches[nextIndex]
+
+    editor.chain().focus().setTextSelection({ from: target.from, to: target.to }).run()
+    setFindProgress({ index: nextIndex + 1, total: matches.length })
+
+    const dom = editor.view.domAtPos(target.from).node
+    const el = (dom.nodeType === Node.TEXT_NODE ? dom.parentElement : dom) as HTMLElement | null
+    el?.scrollIntoView({ block: 'center', behavior: 'smooth' })
   }
 
   function replaceInDocument() {
@@ -911,18 +926,52 @@ ${html}
 
   function replaceAllInDocument() {
     if (!editor || !findReplace.query) return
-    const markdown = editor.getMarkdown()
-    const flags = findReplace.caseSensitive ? 'g' : 'gi'
-    const escaped = findReplace.query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    const replaced = markdown.replace(new RegExp(escaped, flags), findReplace.replacement)
-    if (replaced !== markdown) {
-      editor.commands.setContent(replaced, { contentType: 'markdown' })
-      setMessage('已替换全部匹配')
+    const { state } = editor
+    const rawQuery = findReplace.query
+    const needle = findReplace.caseSensitive ? rawQuery : rawQuery.toLowerCase()
+    const ranges: Array<{ from: number; to: number }> = []
+
+    state.doc.descendants((node, pos) => {
+      if (!node.isText) return true
+      const text = node.text || ''
+      const haystack = findReplace.caseSensitive ? text : text.toLowerCase()
+      let index = haystack.indexOf(needle)
+      while (index >= 0) {
+        ranges.push({ from: pos + index, to: pos + index + rawQuery.length })
+        index = haystack.indexOf(needle, index + Math.max(rawQuery.length, 1))
+      }
+      return true
+    })
+
+    if (ranges.length === 0) {
+      setFindProgress(null)
+      setMessage('未找到匹配内容')
+      return
     }
+
+    // 单个事务内从后往前替换：只产生一步撤销，也不会误伤链接地址或代码块内容
+    const tr = state.tr
+    const replacement = findReplace.replacement
+    for (let i = ranges.length - 1; i >= 0; i -= 1) {
+      const { from, to } = ranges[i]
+      if (replacement) tr.replaceWith(from, to, state.schema.text(replacement))
+      else tr.delete(from, to)
+    }
+    editor.view.dispatch(tr)
+    setFindProgress({ index: 0, total: ranges.length })
+    setMessage(`已替换 ${ranges.length} 处匹配`)
   }
 
+  // 用 ref 持有最新处理函数：监听器只绑定一次，不再随每次渲染解绑/重绑
+  const shortcutsRef = useRef<(event: KeyboardEvent) => void>(() => {})
+
   useEffect(() => {
-    function shortcuts(event: KeyboardEvent) {
+    const handler = (event: KeyboardEvent) => shortcutsRef.current(event)
+    window.addEventListener('keydown', handler)
+    return () => window.removeEventListener('keydown', handler)
+  }, [])
+
+  shortcutsRef.current = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
         event.preventDefault()
         void saveDocument(event.shiftKey)
@@ -986,7 +1035,8 @@ ${html}
         event.preventDefault()
         if (isEditorUsable(editor)) editor.chain().focus().toggleUnderline().run()
       }
-      if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key === 'S') {
+      // 删除线改用 Alt+Shift+5（与 Typora 一致），把 Ctrl+Shift+S 让给“另存为”
+      if (event.altKey && event.shiftKey && (event.key === '5' || event.key === '%')) {
         event.preventDefault()
         if (isEditorUsable(editor)) editor.chain().focus().toggleStrike().run()
       }
@@ -1002,7 +1052,7 @@ ${html}
         event.preventDefault()
         if (isEditorUsable(editor)) editor.chain().focus().toggleTaskList().run()
       }
-      if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key === 'c') {
+      if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === 'c') {
         event.preventDefault()
         if (isEditorUsable(editor)) editor.chain().focus().toggleCodeBlock().run()
       }
@@ -1014,7 +1064,7 @@ ${html}
         event.preventDefault()
         toggleSourceMode()
       }
-      if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key === 'j') {
+      if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === 'j') {
         event.preventDefault()
         void exportHtml()
       }
@@ -1082,10 +1132,7 @@ ${html}
       if (event.key === 'Escape' && quickOpen) {
         setQuickOpen(false)
       }
-    }
-    window.addEventListener('keydown', shortcuts)
-    return () => window.removeEventListener('keydown', shortcuts)
-  })
+  };
 
   useEffect(() => {
     if (theme === 'auto') document.documentElement.removeAttribute('data-theme')
@@ -1516,11 +1563,14 @@ ${html}
               type="text"
               placeholder="查找"
               value={findReplace.query}
-              onChange={(e) => setFindReplace((p) => ({ ...p, query: e.target.value }))}
+              onChange={(e) => { setFindReplace((p) => ({ ...p, query: e.target.value })); setFindProgress(null) }}
               onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); findInDocument() } }}
               autoFocus
             />
             <button title="查找下一个" onClick={findInDocument}>下一个</button>
+            {findProgress && (
+              <span className="find-progress">{findProgress.total > 0 ? `${findProgress.index} / ${findProgress.total}` : ''}</span>
+            )}
             <button title="关闭" onClick={() => setFindReplace((p) => ({ ...p, visible: false }))}><X /></button>
           </div>
           <div className="replace-row">

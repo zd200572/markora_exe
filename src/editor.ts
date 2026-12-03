@@ -19,7 +19,7 @@ import { Plugin, TextSelection } from '@tiptap/pm/state'
 import type { Editor } from '@tiptap/core'
 import type { OutlineItem } from './model'
 import { convertFileSrc, isTauri } from '@tauri-apps/api/core'
-import { authorizeNativeImage } from './native'
+import { authorizeNativeImage, isDesktop, localAssetUrl } from './native'
 import { MarkdownMarkers } from './mark-annotations'
 
 export {
@@ -183,6 +183,9 @@ function localImage(documentPath?: string) {
             void authorizeNativeImage(documentPath!, source).then((authorizedPath) => {
               if (requestedSource === source) image.src = convertFileSrc(authorizedPath)
             }).catch(() => image.removeAttribute('src'))
+          } else if (localPath && isDesktop()) {
+            // PyWebView：走本地图片代理，由桌面壳校验路径后再返回文件
+            image.src = localAssetUrl(documentPath!, source)
           } else {
             image.src = source
           }

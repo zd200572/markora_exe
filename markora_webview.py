@@ -8,12 +8,16 @@ from __future__ import annotations
 
 import atexit
 import json
+import mimetypes
 import os
+import re
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import http.server
 import socketserver
 import webview
@@ -62,6 +66,24 @@ def _atomic_write_text(path: str, contents: str) -> None:
         raise
 
 
+def cleanup_export_temp_files():
+    """Remove export snapshots older than a day so %TEMP% does not grow forever."""
+    try:
+        temp_dir = tempfile.gettempdir()
+        cutoff = time.time() - 24 * 3600
+        for name in os.listdir(temp_dir):
+            if not name.startswith("markora_") or not name.endswith(".html"):
+                continue
+            full = os.path.join(temp_dir, name)
+            try:
+                if os.path.getmtime(full) < cutoff:
+                    os.remove(full)
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+
 def resolve_dist() -> str:
     """Locate the bundled `dist` directory (PyInstaller one-file, one-dir or source)."""
     if getattr(sys, "frozen", False):
@@ -99,6 +121,98 @@ def remove_instance_port(port: int):
         pass
 
 
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico"}
+WORKSPACE_DOC_EXTENSIONS = {".md", ".markdown", ".txt"}
+WORKSPACE_SKIP_DIRS = {
+    ".git", ".hg", ".svn", ".obsidian", ".trash", ".idea", ".vscode",
+    "node_modules", "__pycache__", "dist", "build", "target",
+}
+WORKSPACE_FILE_LIMIT = 2000
+WORKSPACE_DEPTH_LIMIT = 8
+EXTERNAL_URL_RE = re.compile(r"^(?:[a-z][a-z0-9+.-]*:)?//", re.I)
+
+
+class AssetScope:
+    """Tracks which documents / workspaces the renderer may load local assets from.
+
+    Everything is compared through normalize_path so Windows case and separator
+    differences cannot be used to slip past the check.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._documents: set[str] = set()
+        self._roots: set[str] = set()
+
+    def allow_document(self, path: str | None):
+        if not path:
+            return
+        with self._lock:
+            self._documents.add(normalize_path(path))
+
+    def allow_root(self, path: str | None):
+        if not path:
+            return
+        with self._lock:
+            self._roots.add(normalize_path(path))
+
+    def is_workspace_root(self, path: str | None) -> bool:
+        if not path:
+            return False
+        with self._lock:
+            return normalize_path(path) in self._roots
+
+    def is_in_workspace(self, path: str | None) -> bool:
+        if not path:
+            return False
+        key = normalize_path(path)
+        with self._lock:
+            roots = tuple(self._roots)
+        for root in roots:
+            if key == root or key.startswith(root + os.sep):
+                return True
+        return False
+
+    def resolve_asset(self, document_path: str, source: str) -> str | None:
+        """Map a relative image reference to a real file, or None when not allowed."""
+        if not document_path or not source:
+            return None
+        cleaned = source.split("?")[0].split("#")[0]
+        if EXTERNAL_URL_RE.match(cleaned):
+            return None
+        if os.path.splitext(cleaned)[1].lower() not in IMAGE_EXTENSIONS:
+            return None
+
+        with self._lock:
+            known_document = normalize_path(document_path) in self._documents
+            roots = tuple(self._roots)
+        if not known_document:
+            return None
+
+        try:
+            document_dir = os.path.dirname(os.path.realpath(document_path))
+            candidate = os.path.realpath(os.path.join(document_dir, cleaned.replace("/", os.sep)))
+        except Exception:
+            return None
+
+        if not os.path.isfile(candidate):
+            return None
+        if os.path.splitext(candidate)[1].lower() not in IMAGE_EXTENSIONS:
+            return None
+
+        target_key = normalize_path(candidate)
+        dir_key = normalize_path(document_dir)
+        if target_key == dir_key or target_key.startswith(dir_key + os.sep):
+            return candidate
+        for root in roots:
+            if target_key == root or target_key.startswith(root + os.sep):
+                return candidate
+        return None
+
+
+ASSET_SCOPE = AssetScope()
+
+
 class Handler(http.server.SimpleHTTPRequestHandler):
     directory = ""
 
@@ -112,6 +226,37 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # Local-only asset server: never let a proxy cache stale bundles.
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/__markora_asset":
+            self._serve_local_asset(parsed.query)
+            return
+        super().do_GET()
+
+    def _serve_local_asset(self, query: str):
+        params = urllib.parse.parse_qs(query)
+        document_path = (params.get("doc") or [""])[0]
+        source = (params.get("src") or [""])[0]
+        target = ASSET_SCOPE.resolve_asset(document_path, source)
+        if not target:
+            self.send_error(403, "Asset not allowed")
+            return
+        try:
+            with open(target, "rb") as handle:
+                data = handle.read()
+        except Exception:
+            self.send_error(404, "Asset not found")
+            return
+        content_type = mimetypes.guess_type(target)[0] or "application/octet-stream"
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except Exception:
+            pass
 
 
 def free_port() -> int:
@@ -400,6 +545,7 @@ class DesktopAPI:
             contents = _read_file_text(path)
             if contents is None:
                 return {"ok": False, "error": f"无法读取文件：{path}"}
+            ASSET_SCOPE.allow_document(path)
             title = os.path.splitext(os.path.basename(path))[0]
             return {"ok": True, "document": {"path": path, "title": title, "contents": contents}}
         except Exception as e:
@@ -415,12 +561,17 @@ class DesktopAPI:
         contents = _read_file_text(path)
         if contents is None:
             return None
+        ASSET_SCOPE.allow_document(path)
         title = os.path.splitext(os.path.basename(path))[0]
         return {"path": path, "title": title, "contents": contents}
 
     def read_markdown_file(self, path: str):
         """Contents of the given file, or None if it cannot be read."""
-        return _read_file_text(path)
+        contents = _read_file_text(path)
+        if contents is not None:
+            # 允许该文档引用自己目录下的本地图片
+            ASSET_SCOPE.allow_document(path)
+        return contents
 
     def save_markdown(self, path: str | None, suggested_name: str, contents: str,
                       expected_contents: str | None = None, force: bool = False):
@@ -451,6 +602,7 @@ class DesktopAPI:
                     return {"ok": False, "error": "EXTERNAL_DOCUMENT_CHANGED"}
 
             _atomic_write_text(path, contents)
+            ASSET_SCOPE.allow_document(path)
             return {"ok": True, "path": path}
         except Exception as e:
             return {"ok": False, "error": str(e)}
@@ -464,8 +616,86 @@ class DesktopAPI:
         except Exception:
             return False
 
+    # ---- 工作区 ----
+
+    def _scan_workspace(self, root: str) -> dict:
+        root_abs = os.path.abspath(root)
+        files: list[dict] = []
+        for current, dirs, names in os.walk(root_abs):
+            depth = len(os.path.relpath(current, root_abs).split(os.sep)) - 1
+            if depth >= WORKSPACE_DEPTH_LIMIT:
+                dirs[:] = []
+            dirs[:] = [
+                name for name in dirs
+                if not name.startswith(".") and name.lower() not in WORKSPACE_SKIP_DIRS
+            ]
+            for name in names:
+                if name.startswith("."):
+                    continue
+                if os.path.splitext(name)[1].lower() not in WORKSPACE_DOC_EXTENSIONS:
+                    continue
+                full = os.path.join(current, name)
+                files.append({
+                    "path": full,
+                    "relativePath": os.path.relpath(full, root_abs).replace(os.sep, "/"),
+                    "title": os.path.splitext(name)[0],
+                })
+                if len(files) >= WORKSPACE_FILE_LIMIT:
+                    break
+            if len(files) >= WORKSPACE_FILE_LIMIT:
+                break
+        files.sort(key=lambda item: item["relativePath"].lower())
+        return {"root": root_abs, "name": os.path.basename(root_abs) or root_abs, "files": files}
+
+    def open_workspace(self):
+        try:
+            win = self._get_window()
+            res = win.create_file_dialog(webview.FOLDER_DIALOG)
+            if not res:
+                return None
+            root = res if isinstance(res, str) else res[0]
+            if not root or not os.path.isdir(root):
+                return None
+            ASSET_SCOPE.allow_root(root)
+            return self._scan_workspace(root)
+        except Exception:
+            return None
+
+    def refresh_workspace(self, root: str):
+        try:
+            if not root or not os.path.isdir(root) or not ASSET_SCOPE.is_workspace_root(root):
+                return {"root": root or "", "name": os.path.basename(root or ""), "files": []}
+            return self._scan_workspace(root)
+        except Exception:
+            return {"root": root or "", "name": os.path.basename(root or ""), "files": []}
+
+    def read_workspace_document(self, path: str):
+        try:
+            if not path or not os.path.isfile(path):
+                return {"ok": False, "error": "文件不存在"}
+            if not ASSET_SCOPE.is_in_workspace(path):
+                return {"ok": False, "error": "该文件不在已授权的工作区内"}
+            contents = _read_file_text(path)
+            if contents is None:
+                return {"ok": False, "error": "无法读取文件"}
+            ASSET_SCOPE.allow_document(path)
+            title = os.path.splitext(os.path.basename(path))[0]
+            return {"ok": True, "document": {"path": path, "title": title, "contents": contents}}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def reveal_in_folder(self, path: str):
+        try:
+            if not path or not os.path.exists(path):
+                return False
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+            return True
+        except Exception:
+            return False
+
 
 def main() -> int:
+    cleanup_export_temp_files()
     current_args = os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "")
     fast_flags = [
         "--disable-background-networking",
@@ -517,6 +747,7 @@ def main() -> int:
 
         title = os.path.splitext(os.path.basename(path))[0]
         doc = {"path": path, "title": title, "contents": contents}
+        ASSET_SCOPE.allow_document(path)
 
         # 前端还没开始消费文档时，evaluate_js 只会阻塞并可能迟到投递，直接入队
         if not api._frontend_ready:

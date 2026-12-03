@@ -203,6 +203,11 @@ export async function saveNativeDocument(
 }
 
 export async function revealNativeDocument(path: string) {
+  const pywebview = (window as any).pywebview
+  if (pywebview?.api?.reveal_in_folder) {
+    await pywebview.api.reveal_in_folder(path)
+    return
+  }
   if (!isTauri()) return
   return invoke<void>('reveal_in_folder', { path })
 }
@@ -365,18 +370,42 @@ export async function authorizeNativeImage(documentPath: string, source: string)
 }
 
 export async function openNativeWorkspace(): Promise<Workspace | null> {
+  const pywebview = (window as any).pywebview
+  if (pywebview?.api?.open_workspace) {
+    return await pywebview.api.open_workspace()
+  }
   if (!isTauri()) return null
   return invoke<Workspace | null>('open_workspace')
 }
 
 export async function refreshNativeWorkspace(root: string): Promise<Workspace> {
+  const pywebview = (window as any).pywebview
+  if (pywebview?.api?.refresh_workspace) {
+    return await pywebview.api.refresh_workspace(root)
+  }
   if (!isTauri()) return { root, name: '', files: [] }
   return invoke<Workspace>('refresh_workspace', { root })
 }
 
 export async function readNativeWorkspaceDocument(path: string): Promise<OpenedDocument> {
+  const pywebview = (window as any).pywebview
+  if (pywebview?.api?.read_workspace_document) {
+    const result = await pywebview.api.read_workspace_document(path)
+    if (result && typeof result === 'object' && 'ok' in result) {
+      if (!result.ok || !result.document) throw new Error(result.error ?? `Cannot read ${path}`)
+      return result.document as OpenedDocument
+    }
+    if (result) return result as OpenedDocument
+    throw new Error(`Cannot read ${path}`)
+  }
   if (!isTauri()) throw new Error('Not in desktop environment')
   return invoke<OpenedDocument>('read_workspace_document', { path })
+}
+
+/** URL for the local image proxy, which only serves assets next to an opened document. */
+export function localAssetUrl(documentPath: string, source: string): string {
+  const params = new URLSearchParams({ doc: documentPath, src: source })
+  return `/__markora_asset?${params.toString()}`
 }
 
 export async function readExternalDocument(path: string): Promise<string> {
