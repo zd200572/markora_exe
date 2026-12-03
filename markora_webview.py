@@ -46,6 +46,22 @@ def _read_file_text(path: str) -> str | None:
         return None
 
 
+def _atomic_write_text(path: str, contents: str) -> None:
+    """Write text through a sibling temp file + os.replace so a crash never truncates it."""
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    fd, temp_path = tempfile.mkstemp(prefix=".markora-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(contents)
+        os.replace(temp_path, path)
+    except Exception:
+        try:
+            os.remove(temp_path)
+        except Exception:
+            pass
+        raise
+
+
 def resolve_dist() -> str:
     """Locate the bundled `dist` directory (PyInstaller one-file, one-dir or source)."""
     if getattr(sys, "frozen", False):
@@ -115,6 +131,16 @@ def startup_document_path(argv: list[str]) -> str | None:
     return None
 
 
+def normalize_path(path: str | None) -> str:
+    """Canonical form for comparing paths (Windows: separators + case)."""
+    if not path:
+        return ""
+    try:
+        return os.path.normcase(os.path.normpath(os.path.abspath(path)))
+    except Exception:
+        return os.path.normcase(path)
+
+
 def try_send_to_running_instance(file_path: str | None) -> bool:
     """If another Markora instance is running, notify it to open file_path (or focus) and return True."""
     if not os.path.isfile(INSTANCE_PORT_FILE):
@@ -142,12 +168,12 @@ def try_send_to_running_instance(file_path: str | None) -> bool:
             if resp.strip().startswith(b"OK"):
                 return True
             return False
+    except ConnectionRefusedError:
+        # 只有“连接被拒绝”才能确定对端进程已退出，此时清理失效端口文件是安全的
+        remove_instance_port(port)
+        return False
     except Exception:
-        # 连不上通常意味着旧实例已经退出，清掉失效的端口文件
-        try:
-            os.remove(INSTANCE_PORT_FILE)
-        except Exception:
-            pass
+        # socket.timeout / 读超时等瞬时异常：活实例可能只是忙，绝不能删它的端口文件
         return False
 
 
@@ -218,12 +244,24 @@ class DesktopAPI:
         # 外部打开请求在前端尚未就绪时的暂存队列
         self._queue_lock = threading.Lock()
         self._pending_documents: list[dict] = []
+        # 前端完成初始化（开始消费启动文档/队列）后才允许直接 evaluate_js 推送
+        self._frontend_ready = False
+        self._draft_lock = threading.Lock()
 
     def _get_window(self):
         return self._window or webview.active_window()
 
-    def push_document(self, doc: dict) -> bool:
-        """Push a document to the live frontend. Returns False if the page is not ready."""
+    def mark_frontend_ready(self):
+        """Called by the frontend once its document listeners are registered."""
+        self._frontend_ready = True
+        return True
+
+    def push_document(self, doc: dict, timeout: float = 0.8) -> bool:
+        """Push a document to the live frontend, bounded in time.
+
+        pywebview 的 evaluate_js 在页面未完成加载时会一直等回调；这里放到独立线程里
+        限时等待，避免把 IPC 线程一起拖死。超时即视为“未就绪”，由队列兜底。
+        """
         win = self._window
         if not win:
             return False
@@ -234,45 +272,31 @@ class DesktopAPI:
             "  catch (e) { return false; }"
             "})()"
         )
-        try:
-            return win.evaluate_js(script) is True
-        except Exception:
-            return False
+        outcome: dict[str, bool] = {}
 
-    def push_document_with_retry(self, doc: dict, attempts: int = 3, per_try_timeout: float = 0.5) -> bool:
-        """Try to push a document, but never block the IPC thread for long.
+        def worker():
+            try:
+                outcome["ok"] = win.evaluate_js(script) is True
+            except Exception:
+                outcome["ok"] = False
 
-        pywebview 的 evaluate_js 在页面尚未加载完成时会一直等回调，没有超时；
-        这里放到独立线程里跑并限时等待，超时就当作“前端未就绪”，交给队列兜底。
-        """
-        for index in range(attempts):
-            outcome: dict[str, bool] = {}
-
-            def worker():
-                try:
-                    outcome["ok"] = self.push_document(doc)
-                except Exception:
-                    outcome["ok"] = False
-
-            thread = threading.Thread(target=worker, daemon=True)
-            thread.start()
-            thread.join(per_try_timeout)
-            if outcome.get("ok"):
-                return True
-            if index < attempts - 1:
-                time.sleep(0.1)
-        return False
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        thread.join(timeout)
+        return bool(outcome.get("ok"))
 
     def queue_document(self, doc: dict):
         """Hold a document until the frontend asks for it (same path replaces the old entry)."""
+        key = normalize_path(doc.get("path"))
         with self._queue_lock:
             self._pending_documents = [
-                item for item in self._pending_documents if item.get("path") != doc.get("path")
+                item for item in self._pending_documents if normalize_path(item.get("path")) != key
             ]
             self._pending_documents.append(doc)
 
     def take_pending_documents(self):
         """Documents queued while the frontend was still loading; consumed on read."""
+        self._frontend_ready = True
         with self._queue_lock:
             docs = self._pending_documents
             self._pending_documents = []
@@ -285,10 +309,11 @@ class DesktopAPI:
             if not isinstance(draft, dict):
                 return False
             os.makedirs(APPDATA_DIR, exist_ok=True)
-            fd, temp_path = tempfile.mkstemp(prefix="draft-", suffix=".tmp", dir=APPDATA_DIR)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(draft, f, ensure_ascii=False)
-            os.replace(temp_path, DRAFT_FILE)
+            with self._draft_lock:
+                fd, temp_path = tempfile.mkstemp(prefix="draft-", suffix=".tmp", dir=APPDATA_DIR)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(draft, f, ensure_ascii=False)
+                os.replace(temp_path, DRAFT_FILE)
             return True
         except Exception:
             if temp_path and os.path.exists(temp_path):
@@ -303,7 +328,19 @@ class DesktopAPI:
             return None
         try:
             with open(DRAFT_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
+                draft = json.load(f)
+            if not isinstance(draft, dict):
+                return None
+            # 标记草稿是否已经比磁盘文件旧：旧草稿不应该盖掉刚打开的文件
+            path = draft.get("path")
+            ts = draft.get("ts")
+            draft["stale"] = False
+            if isinstance(path, str) and isinstance(ts, (int, float)) and os.path.isfile(path):
+                try:
+                    draft["stale"] = os.path.getmtime(path) * 1000 > float(ts)
+                except Exception:
+                    draft["stale"] = False
+            return draft
         except Exception:
             try:
                 os.replace(DRAFT_FILE, DRAFT_FILE + ".bad")
@@ -333,8 +370,7 @@ class DesktopAPI:
             if not res:
                 return None
             path = res if isinstance(res, str) else res[0]
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(contents)
+            _atomic_write_text(path, contents)
             return os.path.basename(path)
         except Exception as e:
             return f"error: {e}"
@@ -342,8 +378,9 @@ class DesktopAPI:
     def open_export_in_browser(self, title: str, contents: str):
         try:
             safe_title = "".join(c for c in title if c.isalnum() or c in (" ", "-", "_")).strip() or "export"
-            temp_path = os.path.join(tempfile.gettempdir(), f"markora_{safe_title}.html")
-            with open(temp_path, "w", encoding="utf-8") as f:
+            # 唯一文件名，避免同一标题的导出互相覆盖，也便于后续清理
+            fd, temp_path = tempfile.mkstemp(prefix=f"markora_{safe_title}_", suffix=".html")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(contents)
             os.startfile(temp_path)
             return True
@@ -358,18 +395,19 @@ class DesktopAPI:
                 file_types=("Markdown Files (*.md;*.markdown;*.txt)", "All Files (*.*)"),
             )
             if not res:
-                return None
+                return {"ok": False, "cancelled": True}
             path = res if isinstance(res, str) else res[0]
             contents = _read_file_text(path)
             if contents is None:
-                return None
+                return {"ok": False, "error": f"无法读取文件：{path}"}
             title = os.path.splitext(os.path.basename(path))[0]
-            return {"path": path, "title": title, "contents": contents}
-        except Exception:
-            return None
+            return {"ok": True, "document": {"path": path, "title": title, "contents": contents}}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
 
     def take_startup_document(self):
         """Document requested on the command line, consumed on first read."""
+        self._frontend_ready = True
         path = self._pending_document
         self._pending_document = None
         if not path:
@@ -384,7 +422,14 @@ class DesktopAPI:
         """Contents of the given file, or None if it cannot be read."""
         return _read_file_text(path)
 
-    def save_markdown(self, path: str | None, suggested_name: str, contents: str):
+    def save_markdown(self, path: str | None, suggested_name: str, contents: str,
+                      expected_contents: str | None = None, force: bool = False):
+        """Save a document atomically.
+
+        Returns a structured result so the frontend can tell "user cancelled" apart from
+        "the write actually failed": {"ok": True, "path": ...} / {"ok": False, "cancelled": True}
+        / {"ok": False, "error": "..."}.
+        """
         try:
             if not path:
                 if not suggested_name.lower().endswith(".md"):
@@ -396,13 +441,28 @@ class DesktopAPI:
                     file_types=("Markdown Files (*.md;*.markdown;*.txt)", "All Files (*.*)"),
                 )
                 if not res:
-                    return None
+                    return {"ok": False, "cancelled": True}
                 path = res if isinstance(res, str) else res[0]
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(contents)
-            return path
+
+            # 覆盖前校验磁盘版本，避免静默覆盖外部修改
+            if not force and expected_contents is not None and os.path.isfile(path):
+                current = _read_file_text(path)
+                if current is not None and current != expected_contents:
+                    return {"ok": False, "error": "EXTERNAL_DOCUMENT_CHANGED"}
+
+            _atomic_write_text(path, contents)
+            return {"ok": True, "path": path}
         except Exception as e:
-            return None
+            return {"ok": False, "error": str(e)}
+
+    def quit(self):
+        try:
+            win = self._get_window()
+            if win:
+                win.destroy()
+            return True
+        except Exception:
+            return False
 
 
 def main() -> int:
@@ -458,10 +518,15 @@ def main() -> int:
         title = os.path.splitext(os.path.basename(path))[0]
         doc = {"path": path, "title": title, "contents": contents}
 
-        if api.push_document_with_retry(doc):
+        # 前端还没开始消费文档时，evaluate_js 只会阻塞并可能迟到投递，直接入队
+        if not api._frontend_ready:
+            api.queue_document(doc)
+            return True, "queued"
+
+        if api.push_document(doc):
             return True, "opened"
 
-        # 页面还没挂上 __markoraOpenFile（例如刚启动、正在加载）：先入队，避免丢文件
+        # 页面刚就绪又立刻失联等极端情况：入队兜底，绝不丢文件
         api.queue_document(doc)
         return True, "queued"
 
@@ -488,6 +553,8 @@ def main() -> int:
     api._window = window
 
     def on_closing():
+        # 不在 UI 线程同步求值（历史上会与 WebView2 死锁）；用短命线程限时落盘，
+        # 给关闭前最后这段时间的改动一次写入机会，超时也不拖住退出。
         def flush_draft():
             try:
                 s = window.evaluate_js("window.__getDraft && window.__getDraft()")
@@ -496,7 +563,9 @@ def main() -> int:
             except Exception:
                 pass
 
-        threading.Thread(target=flush_draft, daemon=True).start()
+        thread = threading.Thread(target=flush_draft, daemon=True)
+        thread.start()
+        thread.join(0.8)
 
     window.events.closing += on_closing
     os.makedirs(WEBVIEW_STORAGE_DIR, exist_ok=True)

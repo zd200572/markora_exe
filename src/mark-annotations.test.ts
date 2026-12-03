@@ -145,7 +145,11 @@ describe('inline Markdown markers', () => {
     expect(getVisibleMarkers(instance)).toHaveLength(2)
 
     window.dispatchEvent(new MouseEvent('mouseup'))
-    await new Promise((resolve) => setTimeout(resolve, 20))
+    // 标记刷新走 requestAnimationFrame，固定 20ms 在并发跑测试时会偶发不够，改为轮询等待
+    const deadline = Date.now() + 1000
+    while (getVisibleMarkers(instance).length !== 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
     expect(getVisibleMarkers(instance)).toHaveLength(0)
   })
 

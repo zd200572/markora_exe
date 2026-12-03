@@ -1428,6 +1428,18 @@ button {
 
 .close-confirmation-actions button:hover { background: var(--bg-hover); }
 .close-confirmation-actions .danger { border-color: #d94a44; color: #fff; background: #d94a44; }
+
+.external-conflict-dialog { width: min(480px, 94vw); }
+
+.external-conflict-actions {
+  flex-wrap: wrap;
+  justify-content: stretch;
+}
+
+.external-conflict-actions button {
+  flex: 1 1 auto;
+  white-space: nowrap;
+}
 .close-confirmation-actions .danger:hover { background: #c63d38; }
 
 @keyframes settings-pop { from { transform: translateY(8px) scale(0.98); opacity: 0; } to { transform: none; opacity: 1; } }

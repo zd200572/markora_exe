@@ -24,6 +24,8 @@ export interface DraftData {
   content: string
   path: string | null
   ts: number
+  /** 磁盘文件比草稿更新时为 true，此时不应拿草稿覆盖磁盘内容 */
+  stale?: boolean
 }
 
 export function isDesktop(): boolean {
@@ -81,6 +83,7 @@ export async function loadNativeDraft(): Promise<DraftData | null> {
           content: data.content,
           path: typeof data.path === 'string' ? data.path : null,
           ts: typeof data.ts === 'number' ? data.ts : Date.now(),
+          stale: data.stale === true,
         }
       }
     } catch (e) {
@@ -102,15 +105,61 @@ export async function clearNativeDraft(): Promise<boolean> {
   return false
 }
 
-export async function openNativeDocument(): Promise<OpenedDocument | null> {
+export interface OpenResult {
+  ok: boolean
+  document?: OpenedDocument
+  cancelled?: boolean
+  error?: string
+}
+
+export interface SaveResult {
+  ok: boolean
+  path?: string
+  cancelled?: boolean
+  error?: string
+}
+
+const IS_WINDOWS = typeof navigator !== 'undefined' && /^win/i.test(navigator.platform ?? '')
+
+/** Canonical form for comparing the same file written two different ways. */
+export function normalizeDocPath(path: string | null | undefined): string {
+  if (!path) return ''
+  const unified = path.replace(/\\/g, '/').replace(/\/{2,}/g, '/')
+  return IS_WINDOWS ? unified.toLowerCase() : unified
+}
+
+export async function markFrontendReady(): Promise<void> {
+  if (!isDesktop() || isTauri()) return
+  const api = (window as any).pywebview?.api
+  if (api && typeof api.mark_frontend_ready === 'function') {
+    try {
+      await api.mark_frontend_ready()
+    } catch (e) {
+      console.error('mark_frontend_ready failed', e)
+    }
+  }
+}
+
+export async function openNativeDocument(): Promise<OpenResult> {
   const pywebview = (window as any).pywebview
   if (pywebview?.api?.open_markdown) {
-    return await pywebview.api.open_markdown()
+    const result = await pywebview.api.open_markdown()
+    if (result && typeof result === 'object' && 'ok' in result) {
+      return {
+        ok: Boolean(result.ok),
+        document: result.document ?? undefined,
+        cancelled: Boolean(result.cancelled),
+        error: result.error ?? undefined,
+      }
+    }
+    // 兼容旧版后端：直接返回文档对象或 null
+    return result ? { ok: true, document: result as OpenedDocument } : { ok: false, cancelled: true }
   }
   if (isTauri()) {
-    return invoke<OpenedDocument | null>('open_markdown')
+    const document = await invoke<OpenedDocument | null>('open_markdown')
+    return document ? { ok: true, document } : { ok: false, cancelled: true }
   }
-  return null
+  return { ok: false, cancelled: true }
 }
 
 export async function saveNativeDocument(
@@ -119,21 +168,38 @@ export async function saveNativeDocument(
   contents: string,
   expectedContents?: string,
   force = false,
-): Promise<string | null> {
+): Promise<SaveResult> {
   const pywebview = (window as any).pywebview
   if (pywebview?.api?.save_markdown) {
-    return await pywebview.api.save_markdown(path ?? null, suggestedName, contents)
+    const result = await pywebview.api.save_markdown(
+      path ?? null,
+      suggestedName,
+      contents,
+      expectedContents ?? null,
+      force,
+    )
+    if (result && typeof result === 'object' && 'ok' in result) {
+      return {
+        ok: Boolean(result.ok),
+        path: result.path ?? undefined,
+        cancelled: Boolean(result.cancelled),
+        error: result.error ?? undefined,
+      }
+    }
+    // 兼容旧版后端：返回路径字符串或 null
+    return result ? { ok: true, path: String(result) } : { ok: false, cancelled: true }
   }
   if (isTauri()) {
-    return invoke<string | null>('save_markdown', {
+    const saved = await invoke<string | null>('save_markdown', {
       path: path ?? null,
       suggestedName,
       contents,
       expectedContents: expectedContents ?? null,
       force,
     })
+    return saved ? { ok: true, path: saved } : { ok: false, cancelled: true }
   }
-  return null
+  return { ok: false, error: '当前环境不支持保存文件' }
 }
 
 export async function revealNativeDocument(path: string) {
@@ -242,10 +308,11 @@ export async function takeStartupDocuments(): Promise<OpenedDocument[]> {
   return startupDocumentsPromise
 }
 
-// 外部打开请求在前端就绪前由 Python 端暂存，这里主动取走（消耗型，重复调用返回空数组）
-export async function takePendingDocuments(): Promise<OpenedDocument[]> {
-  if (isTauri()) return []
-  if (!isDesktop()) return []
+// 外部打开请求在前端就绪前由 Python 端暂存，这里主动取走（消耗型）。
+// 首次拉取做 memoize：React StrictMode 双挂载时两次调用共享同一结果，不会丢掉队列。
+let pendingDocumentsPromise: Promise<OpenedDocument[]> | null = null
+
+async function fetchPendingDocuments(): Promise<OpenedDocument[]> {
   await whenPyWebViewReady()
   const w = window as any
   const api = w.pywebview?.api
@@ -258,6 +325,14 @@ export async function takePendingDocuments(): Promise<OpenedDocument[]> {
     }
   }
   return []
+}
+
+export async function takePendingDocuments(fresh = false): Promise<OpenedDocument[]> {
+  if (isTauri() || !isDesktop()) return []
+  if (!fresh && pendingDocumentsPromise) return pendingDocumentsPromise
+  const promise = fetchPendingDocuments()
+  if (!fresh) pendingDocumentsPromise = promise
+  return promise
 }
 
 export async function onNativeDocumentOpened(handler: (document: OpenedDocument) => void): Promise<UnlistenFn> {

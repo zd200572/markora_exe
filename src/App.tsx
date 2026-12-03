@@ -9,7 +9,7 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { buildFileTree, classifyExternalChange, createNote, displayDate, flattenTree, getOutline, getWordCount, isFileDirty, noteFromFile, titleFromPath, type Note, WELCOME_NOTE } from './model'
-import { clearNativeDraft, exportHtmlFile, isDesktop, loadNativeDraft, onMenuAction, onNativeCloseRequested, onNativeDocumentOpened, onToast, openNativeDocument, openNativeWorkspace, openExportInBrowser, quitNativeApp, readExternalDocument, readNativeWorkspaceDocument, refreshNativeWorkspace, revealNativeDocument, saveNativeDocument, saveNativeDraft, startWindowDrag, syncThemeMenu, takePendingDocuments, takeStartupDocuments, type OpenedDocument, type Workspace } from './native'
+import { clearNativeDraft, exportHtmlFile, isDesktop, loadNativeDraft, markFrontendReady, normalizeDocPath, onMenuAction, onNativeCloseRequested, onNativeDocumentOpened, onToast, openNativeDocument, openNativeWorkspace, openExportInBrowser, quitNativeApp, readExternalDocument, readNativeWorkspaceDocument, refreshNativeWorkspace, revealNativeDocument, saveNativeDocument, saveNativeDraft, startWindowDrag, syncThemeMenu, takePendingDocuments, takeStartupDocuments, type OpenedDocument, type Workspace } from './native'
 import { commitMarkdownSourceEdit, createEditorExtensions, getEditorOutline, isEditorUsable } from './editor'
 
 class ErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
@@ -55,6 +55,14 @@ function loadNotes(): Note[] {
   }
 }
 
+// 把底层异常翻译成用户看得懂的提示，同时保留原始信息便于排查
+function describeSaveError(error?: string): string {
+  if (!error) return '未知错误'
+  if (/WinError 5|拒绝访问|Access is denied/i.test(error)) return '文件只读或被其他程序占用，无法写入'
+  if (/WinError 32|另一个程序正在使用|being used by another process/i.test(error)) return '文件正被其他程序占用，请关闭后重试'
+  return error
+}
+
 function App() {
   const [notes, setNotes] = useState<Note[]>(loadNotes)
   const [activeId, setActiveId] = useState(() => localStorage.getItem(ACTIVE_KEY) ?? 'welcome')
@@ -73,12 +81,16 @@ function App() {
   const [richOutline, setRichOutline] = useState<ReturnType<typeof getOutline>>([])
   const [workspace, setWorkspace] = useState<Workspace | null>(null)
   const [externalConflicts, setExternalConflicts] = useState<Set<string>>(() => new Set())
+  const [externalPrompt, setExternalPrompt] = useState<{ path: string; diskMarkdown: string } | null>(null)
+  const externalPromptRef = useRef<{ path: string; diskMarkdown: string } | null>(null)
+  const externalConflictsRef = useRef(externalConflicts)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const imageInputRef = useRef<HTMLInputElement>(null)
   const editorRef = useRef<ReturnType<typeof useEditor> | null>(null)
   const active = notes.find((note) => note.id === activeId) ?? notes[0]
   const notesRef = useRef(notes)
   const activeRef = useRef(active)
+  const activeIdRef = useRef(activeId)
   const sourceModeRef = useRef(sourceMode)
   const menuHandlerRef = useRef<(id: string) => void>(() => {})
   const lastSavedRef = useRef<string>('')
@@ -86,7 +98,9 @@ function App() {
 
   useEffect(() => { notesRef.current = notes }, [notes])
   useEffect(() => { activeRef.current = active }, [active])
+  useEffect(() => { activeIdRef.current = activeId }, [activeId])
   useEffect(() => { sourceModeRef.current = sourceMode }, [sourceMode])
+  useEffect(() => { externalConflictsRef.current = externalConflicts }, [externalConflicts])
 
   const snapshot = useCallback(() => {
     let content = activeRef.current?.markdown ?? ''
@@ -148,28 +162,39 @@ function App() {
     }
   }, [snapshot])
 
-  useEffect(() => {
-    let mounted = true
-    void loadNativeDraft().then((d) => {
-      if (!mounted || !d || typeof d.content !== 'string' || !d.content) return
-      lastSavedRef.current = d.content
-      setNotes((currentNotes) => {
-        const current = currentNotes.find((n) => n.id === activeId) ?? currentNotes[0]
-        if (current?.filePath && current.filePath !== d.path) {
-          return currentNotes
+  // 草稿恢复只在初始化流程的最后一步执行，避免旧草稿覆盖刚通过双击打开的文件
+  const restoreDraftIfAppropriate = useCallback(async (hadExternalDocument: boolean) => {
+    const draft = await loadNativeDraft()
+    if (!draft || typeof draft.content !== 'string' || !draft.content) return
+
+    const currentNotes = notesRef.current
+    const currentNote = currentNotes.find((note) => note.id === activeIdRef.current) ?? currentNotes[0]
+    const draftPath = normalizeDocPath(draft.path)
+    const currentPath = normalizeDocPath(currentNote?.filePath)
+
+    if (hadExternalDocument) {
+      // 刚打开了外部文件：只有“同一文件的较新草稿”才允许覆盖
+      if (!draftPath || draftPath !== currentPath) return
+      if (draft.content === currentNote?.markdown) return
+      if (draft.stale) return
+    } else if (currentPath && draftPath && currentPath !== draftPath) {
+      // 当前文稿指向另一个文件，不要用旧草稿覆盖它
+      return
+    }
+
+    lastSavedRef.current = draft.content
+    const next = currentNotes.map((note) => note.id === currentNote?.id
+      ? {
+          ...note,
+          title: draft.path ? titleFromPath(draft.path) : (note.title || '未命名文稿'),
+          markdown: draft.content,
+          filePath: draft.path || note.filePath,
+          updatedAt: draft.ts || Date.now(),
         }
-        const updatedNote: Note = {
-          ...current,
-          title: d.path ? titleFromPath(d.path) : (current?.title || '未命名文稿'),
-          markdown: d.content,
-          filePath: d.path || undefined,
-          updatedAt: d.ts || Date.now(),
-        }
-        return currentNotes.map((n) => n.id === updatedNote.id ? updatedNote : n)
-      })
-      setMessage('已恢复上次未保存的内容')
-    })
-    return () => { mounted = false }
+      : note)
+    notesRef.current = next
+    setNotes(next)
+    setMessage('已恢复上次未保存的内容')
   }, [])
 
   const [quickOpen, setQuickOpen] = useState(false)
@@ -381,14 +406,20 @@ function App() {
 
   function acceptOpenedDocument(opened: OpenedDocument) {
     const current = notesRef.current
-    const existing = current.find((note) => note.filePath === opened.path)
+    const openedKey = normalizeDocPath(opened.path)
+    const existing = current.find((note) => normalizeDocPath(note.filePath) === openedKey)
     if (existing) {
-      if (isFileDirty(existing) && !window.confirm(`“${existing.title}”有未保存修改。要放弃修改并从磁盘重新载入吗？`)) {
+      const sameContent = existing.markdown === opened.contents
+      // 有未保存修改且磁盘内容不同：不弹同步 confirm（会阻塞 WebView2 主线程），
+      // 只切到该标签并标记冲突，把“是否重新载入”交给外部修改弹窗或用户保存时决定。
+      if (isFileDirty(existing) && !sameContent) {
         setActiveId(existing.id)
+        setExternalConflicts((conflicts) => conflicts.has(opened.path) ? conflicts : new Set(conflicts).add(opened.path))
+        setMessage('该文件有未保存修改，已保留本地内容')
         return false
       }
       // 同一个文件可能同时通过实时推送和队列到达：内容一致时只切换标签，避免重复载入
-      if (!isFileDirty(existing) && existing.markdown === opened.contents) {
+      if (sameContent) {
         setActiveId(existing.id)
         return true
       }
@@ -473,9 +504,13 @@ function App() {
       return
     }
     try {
-      const opened = await openNativeDocument()
-      if (!opened) return
-      acceptOpenedDocument(opened)
+      const result = await openNativeDocument()
+      if (result.cancelled) return
+      if (!result.ok || !result.document) {
+        setMessage(`打开失败：${result.error ?? '未知错误'}`)
+        return
+      }
+      acceptOpenedDocument(result.document)
     } catch (error) {
       setMessage(`打开失败：${String(error)}`)
     }
@@ -546,27 +581,34 @@ function App() {
     const markdown = currentMarkdown()
     try {
       const previousPath = active.filePath
-      let path: string | null
-      try {
-        path = await saveNativeDocument(
-          saveAs ? undefined : active.filePath,
-          active.title,
-          markdown,
-          saveAs ? undefined : active.diskMarkdown,
-          force,
-        )
-      } catch (error) {
-        if (saveAs || !active.filePath || !String(error).includes('EXTERNAL_DOCUMENT_CHANGED')) throw error
+      let result = await saveNativeDocument(
+        saveAs ? undefined : active.filePath,
+        active.title,
+        markdown,
+        saveAs ? undefined : active.diskMarkdown,
+        force,
+      )
+
+      // 磁盘版本已变化：交给用户明确决定是否覆盖，而不是静默失败
+      if (!result.ok && result.error === 'EXTERNAL_DOCUMENT_CHANGED' && !saveAs && active.filePath) {
         setExternalConflicts((current) => new Set(current).add(active.filePath!))
         if (!window.confirm('文件刚刚被其他程序修改、移动或删除。仍要用当前内容覆盖或重建它吗？')) return
-        path = await saveNativeDocument(active.filePath, active.title, markdown, active.diskMarkdown, true)
+        result = await saveNativeDocument(active.filePath, active.title, markdown, active.diskMarkdown, true)
       }
-      if (!path) return
+
+      // 用户在系统保存框点了取消：保持安静
+      if (result.cancelled) return
+      if (!result.ok || !result.path) {
+        setMessage(`保存失败：${describeSaveError(result.error)}`)
+        return
+      }
+
+      const path = result.path
       updateActive({ filePath: path, title: titleFromPath(path), diskMarkdown: markdown })
       setExternalConflicts((current) => {
         const next = new Set(current)
         if (previousPath) next.delete(previousPath)
-        next.delete(path!)
+        next.delete(path)
         return next
       })
       setMessage(saveAs ? '副本已保存' : '文件已保存')
@@ -575,6 +617,58 @@ function App() {
     } catch (error) {
       setMessage(`保存失败：${String(error)}`)
     }
+  }
+
+  function closeExternalPrompt() {
+    externalPromptRef.current = null
+    setExternalPrompt(null)
+  }
+
+  async function resolveExternalPrompt(action: 'reload' | 'keep' | 'overwrite') {
+    const prompt = externalPromptRef.current
+    if (!prompt) return
+    const { path, diskMarkdown } = prompt
+    closeExternalPrompt()
+
+    const matches = (candidate: Note) => normalizeDocPath(candidate.filePath) === normalizeDocPath(path)
+    const clearConflict = () => setExternalConflicts((current) => {
+      const updated = new Set(current)
+      updated.delete(path)
+      return updated
+    })
+
+    if (action === 'reload') {
+      const next = notesRef.current.map((note) => matches(note)
+        ? { ...note, markdown: diskMarkdown, diskMarkdown, updatedAt: Date.now() }
+        : note)
+      notesRef.current = next
+      setNotes(next)
+      clearConflict()
+      setMessage('已载入磁盘上的最新修改')
+      return
+    }
+
+    if (action === 'keep') {
+      // 保留本地内容：只标记冲突，绝不写盘
+      setExternalConflicts((current) => current.has(path) ? current : new Set(current).add(path))
+      setMessage('已保留本地内容；保存前会再次确认')
+      return
+    }
+
+    const note = notesRef.current.find(matches)
+    if (!note) return
+    const result = await saveNativeDocument(path, note.title, note.markdown, note.diskMarkdown, true)
+    if (!result.ok) {
+      setMessage(`覆盖失败：${describeSaveError(result.error)}`)
+      return
+    }
+    const next = notesRef.current.map((candidate) => matches(candidate)
+      ? { ...candidate, diskMarkdown: note.markdown, updatedAt: Date.now() }
+      : candidate)
+    notesRef.current = next
+    setNotes(next)
+    clearConflict()
+    setMessage('已用当前内容覆盖磁盘文件')
   }
 
   function importNote(event: React.ChangeEvent<HTMLInputElement>) {
@@ -1051,14 +1145,17 @@ ${html}
     let pendingRetryTimer: number | undefined
 
     void (async () => {
-      // 顺序很重要：先注册实时推送入口，再取启动文档与暂存队列，
-      // 这样后端在这期间推来的文件不会因为“还没有接收方”而丢失。
+      // 顺序很重要：先注册实时推送入口，再通知后端就绪，最后依次消费
+      // 启动文档、加载期队列、草稿，任何一步都不会覆盖前一步打开的文件。
       const unlisten = await onNativeDocumentOpened((document) => acceptOpenedDocument(document))
       if (disposed) {
         unlisten()
         return
       }
       stopListening = unlisten
+
+      await markFrontendReady()
+      if (disposed) return
 
       const startupDocuments = await takeStartupDocuments()
       if (disposed) return
@@ -1068,9 +1165,12 @@ ${html}
       if (disposed) return
       queuedDocuments.forEach(acceptOpenedDocument)
 
+      await restoreDraftIfAppropriate(startupDocuments.length > 0 || queuedDocuments.length > 0)
+      if (disposed) return
+
       // 兜底：极少数情况下后端在取队列之后才完成入队
       pendingRetryTimer = window.setTimeout(() => {
-        void takePendingDocuments().then((documents) => {
+        void takePendingDocuments(true).then((documents) => {
           if (!disposed) documents.forEach(acceptOpenedDocument)
         })
       }, 1500)
@@ -1197,56 +1297,16 @@ ${html}
         const diskMarkdown = await readExternalDocument(path)
         if (disposed) return
         reportedReadFailure = false
-        const note = notesRef.current.find((candidate) => candidate.filePath === path)
+        const note = notesRef.current.find((candidate) => normalizeDocPath(candidate.filePath) === normalizeDocPath(path))
         if (!note) return
         const change = classifyExternalChange(note, diskMarkdown)
         if (change === 'reload') {
-          // 本地未编辑但磁盘已被外部程序改动：询问是重新加载还是用当前内容覆盖磁盘
-          const confirmed = window.confirm(
-            '检测到该文件已被其他程序修改。\n\n' +
-            '• 点击「确定」：重新加载磁盘上的最新内容（替换当前查看内容）\n' +
-            '• 点击「取消」：保留当前内容并覆盖磁盘文件（撤销外部修改）',
-          )
-          if (disposed) return
-          if (confirmed) {
-            const next = notesRef.current.map((candidate) => candidate.filePath === path
-              ? { ...candidate, markdown: diskMarkdown, diskMarkdown, updatedAt: Date.now() }
-              : candidate)
-            notesRef.current = next
-            setNotes(next)
-            setExternalConflicts((current) => {
-              const updated = new Set(current)
-              updated.delete(path)
-              return updated
-            })
-            setMessage('已载入磁盘上的最新修改')
-          } else {
-            try {
-              const savedPath = await saveNativeDocument(
-                path,
-                note.title,
-                note.markdown,
-                note.diskMarkdown,
-                true,
-              )
-              if (disposed) return
-              if (savedPath) {
-                const next = notesRef.current.map((candidate) => candidate.filePath === path
-                  ? { ...candidate, diskMarkdown: note.markdown, updatedAt: Date.now() }
-                  : candidate)
-                notesRef.current = next
-                setNotes(next)
-                setExternalConflicts((current) => {
-                  const updated = new Set(current)
-                  updated.delete(path)
-                  return updated
-                })
-                setMessage('已用当前内容覆盖磁盘文件')
-              }
-            } catch (error) {
-              if (!disposed) setMessage(`覆盖失败：${String(error)}`)
-            }
-          }
+          // 已经由用户明确选择“保留本地内容”的，不再反复弹窗打断
+          if (externalConflictsRef.current.has(path)) return
+          if (externalPromptRef.current?.path === path) return
+          externalPromptRef.current = { path, diskMarkdown }
+          setExternalPrompt({ path, diskMarkdown })
+          return
         } else if (change === 'conflict') {
           setExternalConflicts((current) => current.has(path) ? current : new Set(current).add(path))
         } else {
@@ -1626,6 +1686,21 @@ ${html}
             <div className="close-confirmation-actions">
               <button onClick={() => setCloseConfirmationOpen(false)}>取消</button>
               <button className="danger" onClick={() => void quitNativeApp()}>退出 Markora</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {externalPrompt && (
+        <div className="settings-overlay close-confirmation-overlay" onClick={closeExternalPrompt}>
+          <div className="close-confirmation external-conflict-dialog" role="dialog" aria-modal="true" aria-labelledby="external-conflict-title" onClick={(event) => event.stopPropagation()}>
+            <h2 id="external-conflict-title">文件已被外部修改</h2>
+            <p>
+              「{titleFromPath(externalPrompt.path)}」在磁盘上发生了变化。请选择如何处理，点“保留本地内容”不会写入磁盘。
+            </p>
+            <div className="close-confirmation-actions external-conflict-actions">
+              <button onClick={() => void resolveExternalPrompt('keep')}>保留本地内容</button>
+              <button onClick={() => void resolveExternalPrompt('reload')}>重新加载磁盘版本</button>
+              <button className="danger" onClick={() => void resolveExternalPrompt('overwrite')}>用本地覆盖磁盘</button>
             </div>
           </div>
         </div>
