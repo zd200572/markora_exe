@@ -179,35 +179,37 @@ export async function openExportInBrowser(title: string, contents: string): Prom
   }
 }
 
-function whenPyWebViewReady(timeoutMs = 5000): Promise<boolean> {
+function whenPyWebViewReady(timeoutMs = 8000): Promise<boolean> {
   return new Promise((resolve) => {
+    // pywebview 是分两步注入的：先写入 window.pywebview（此时 api 只是一个空对象占位），
+    // 随后 finish.js 才调用 _createApi 把方法挂到 api 上并派发 pywebviewready。
+    // 只判断 api 是否存在，会在占位阶段就误判为“就绪”，从而取不到启动文档。
     const check = () => {
-      const w = window as any
-      return Boolean(w.pywebview?.api)
+      const api = (window as any).pywebview?.api
+      return Boolean(api) && Object.keys(api).length > 0
     }
     if (check()) {
       resolve(true)
       return
     }
-    const timer = window.setTimeout(() => {
+
+    let settled = false
+    const finish = (ok: boolean) => {
+      if (settled) return
+      settled = true
       window.clearInterval(interval)
-      resolve(check())
-    }, timeoutMs)
+      window.clearTimeout(timer)
+      resolve(ok)
+    }
+
+    const timer = window.setTimeout(() => finish(check()), timeoutMs)
 
     const interval = window.setInterval(() => {
-      if (check()) {
-        window.clearInterval(interval)
-        window.clearTimeout(timer)
-        resolve(true)
-      }
+      if (check()) finish(true)
     }, 30)
 
     window.addEventListener('pywebviewready', () => {
-      if (check()) {
-        window.clearInterval(interval)
-        window.clearTimeout(timer)
-        resolve(true)
-      }
+      if (check()) finish(true)
     }, { once: true })
   })
 }
@@ -220,16 +222,24 @@ export async function takeStartupDocuments(): Promise<OpenedDocument[]> {
   if (isTauri()) {
     return invoke<OpenedDocument[]>('take_pending_documents')
   }
-  if (isDesktop()) {
-    startupDocumentsPromise ??= (async () => {
-      await whenPyWebViewReady()
-      const w = window as any
-      const doc = await w.pywebview?.api?.take_startup_document?.()
-      return doc ? [doc] : []
-    })()
-    return startupDocumentsPromise
+  if (!isDesktop()) {
+    return []
   }
-  return []
+  startupDocumentsPromise ??= (async () => {
+    await whenPyWebViewReady()
+    const w = window as any
+    // 即便等到 pywebviewready，极端情况下方法也可能还没挂上；没取到文档时重试是安全的。
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const api = w.pywebview?.api
+      if (api && typeof api.take_startup_document === 'function') {
+        const doc = await api.take_startup_document()
+        if (doc) return [doc]
+      }
+      if (attempt < 3) await new Promise((r) => window.setTimeout(r, 120))
+    }
+    return []
+  })()
+  return startupDocumentsPromise
 }
 
 export async function onNativeDocumentOpened(handler: (document: OpenedDocument) => void): Promise<UnlistenFn> {
