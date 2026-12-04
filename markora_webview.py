@@ -66,15 +66,15 @@ def _atomic_write_text(path: str, contents: str) -> None:
         raise
 
 
-def cleanup_export_temp_files():
+def cleanup_export_temp_files(temp_dir: str | None = None):
     """Remove export snapshots older than a day so %TEMP% does not grow forever."""
     try:
-        temp_dir = tempfile.gettempdir()
+        directory = temp_dir or tempfile.gettempdir()
         cutoff = time.time() - 24 * 3600
-        for name in os.listdir(temp_dir):
+        for name in os.listdir(directory):
             if not name.startswith("markora_") or not name.endswith(".html"):
                 continue
-            full = os.path.join(temp_dir, name)
+            full = os.path.join(directory, name)
             try:
                 if os.path.getmtime(full) < cutoff:
                     os.remove(full)

@@ -1,0 +1,8 @@
+# 桌面壳运行时（Windows 上依赖系统自带 Edge WebView2）
+pywebview>=6.0,<7.0
+
+# 打包为单文件 exe
+pyinstaller>=6.10,<7.0
+
+# 测试
+pytest>=8.0,<10.0

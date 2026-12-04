@@ -76,32 +76,72 @@
 
 本项目前端基于 React + TypeScript + Vite + TipTap 构建，桌面壳基于 `pywebview`（Microsoft Edge WebView2 内核）并由 PyInstaller 打包。
 
-### 1. 安装前端依赖与构建
+### 1. 安装依赖
+
+前端（Node.js 18+）：
 
 ```bash
 npm install
-npm run build
 ```
 
-构建产物将输出至 `dist/` 目录。
-
-### 2. 本地调试桌面包装层
+桌面壳（Python 3.10+）：
 
 ```bash
-python markora_webview.py
+python -m pip install -r requirements.txt
 ```
 
-### 3. 打包生成单文件 Executable
+`requirements.txt` 声明了 `pywebview`（运行时）、`pyinstaller`（打包）与 `pytest`（测试）的版本范围。
+
+### 2. 构建前端与本地调试
+
+```bash
+npm run build              # 产物输出到 dist/
+python markora_webview.py  # 用本机 WebView2 打开 dist/
+```
+
+### 3. 运行检查与测试
+
+```bash
+npm run check   # vitest + tsc + vite build
+pytest -v       # 桌面壳单元测试（tests/）
+```
+
+### 4. 打包生成单文件 Executable
 
 ```bash
 pyinstaller --noconfirm --clean --distpath distexe --workpath buildwork Markora.spec
 ```
 
-打包完成后，单文件便携可执行文件位于 `distexe/Markora.exe`。
+打包完成后，单文件便携可执行文件位于 `distexe/Markora.exe`。`Markora.spec` 使用仓库内相对路径的图标（`assets/markora.ico`），不依赖开发者本机目录，换一台机器也能直接打包。
 
 ---
 
 ## 📁 目录结构
+
+### 源码仓库（开发用）
+
+```text
+markora_exe/
+├── markora_webview.py          # 桌面壳：静态服务、单实例 IPC、工作区、图片代理、草稿
+├── Markora.spec                # PyInstaller 打包配置（图标为仓库相对路径）
+├── requirements.txt            # Python 依赖（pywebview / pyinstaller / pytest）
+├── pytest.ini                  # pytest 配置（只扫描 tests/）
+├── package.json                # 前端依赖与脚本（npm run check）
+├── index.html                  # 前端入口（含内联 Splash）
+├── src/                        # React + TypeScript 源码
+│   ├── App.tsx                 # 主应用：状态、快捷键、查找替换、导出
+│   ├── native.ts               # 原生能力桥接（Tauri / PyWebView / Browser）
+│   ├── editor.ts               # TipTap 扩展与本地图片路径解析
+│   ├── export-styles.ts        # 导出用的 KaTeX / 代码高亮样式
+│   └── ...
+├── tests/
+│   └── test_markora_webview.py # 桌面壳单元测试
+├── .github/workflows/ci.yml    # CI：windows-latest 执行 npm check + pytest
+├── assets/markora.ico          # 打包用应用图标
+└── dist/                       # 前端构建产物（会被打进 exe）
+```
+
+### 打包发布目录（用户拿到手）
 
 ```text
 matkora/

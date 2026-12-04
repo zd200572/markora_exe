@@ -1,5 +1,11 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import os
+
+# 图标随仓库分发，路径相对 spec 所在目录，避免写死开发者本机路径
+_icon = os.path.join(SPECPATH, 'assets', 'markora.ico')
+if not os.path.isfile(_icon):
+    _icon = None
 
 a = Analysis(
     ['markora_webview.py'],
@@ -35,5 +41,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['D:/Softs/matkora/markora_new.ico'],
+    icon=[_icon] if _icon else [],
 )
