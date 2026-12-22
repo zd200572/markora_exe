@@ -1,6 +1,19 @@
-import { Editor, getExtensionField, type InputRule } from '@tiptap/core'
-import { afterEach, describe, expect, it } from 'vitest'
+// @vitest-environment jsdom
+import { Editor, generateHTML, getExtensionField, type InputRule } from '@tiptap/core'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+vi.mock('mermaid', () => ({
+  default: {
+    initialize: vi.fn(),
+    render: vi.fn(async (_id: string, code: string) => ({
+      svg: `<svg data-mermaid="ok"><text>${code.trim()}</text></svg>`,
+    })),
+  },
+}))
+
 import { createEditorExtensions, getEditorOutline, isEditorUsable, resolveLocalImagePath } from './editor'
+import { exportStylesFor } from './export-styles'
+import { inlineMermaidDiagramsInHtml } from './mermaid-render'
 
 let editor: Editor | undefined
 
@@ -139,5 +152,109 @@ describe('relative image paths', () => {
   it('leaves web and data sources to the webview', () => {
     expect(resolveLocalImagePath('/notes/doc.md', 'https://example.com/logo.png')).toBeNull()
     expect(resolveLocalImagePath('/notes/doc.md', 'data:image/png;base64,abc')).toBeNull()
+  })
+})
+
+describe('code block enhancement', () => {
+  it('renders language selector and copy button without polluting markdown output', async () => {
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    editor = new Editor({
+      element: host,
+      extensions: createEditorExtensions(),
+      content: '```ts\nconst answer = 42\n```',
+      contentType: 'markdown',
+    })
+
+    const select = host.querySelector<HTMLSelectElement>('.code-block-lang')
+    const copyBtn = host.querySelector<HTMLButtonElement>('.code-block-copy')
+    expect(select).not.toBeNull()
+    expect(select!.value).toBe('ts')
+    expect(copyBtn?.textContent).toBe('复制')
+
+    // 切换语言后应更新 Markdown 围栏语言
+    select!.value = 'python'
+    select!.dispatchEvent(new Event('change', { bubbles: true }))
+    expect(editor.getMarkdown()).toContain('```python')
+
+    // 点击复制按钮应复制纯代码内容并切换反馈状态
+    let copied = ''
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async (text: string) => { copied = text } },
+      configurable: true,
+    })
+    copyBtn!.click()
+    await new Promise((r) => setTimeout(r, 10))
+    expect(copied).toBe('const answer = 42')
+    expect(copyBtn!.textContent).toBe('已复制')
+
+    host.remove()
+  })
+})
+
+describe('GitHub callout alerts', () => {
+  it.each(['NOTE', 'TIP', 'IMPORTANT', 'WARNING', 'CAUTION'] as const)(
+    'parses, renders, and round-trips %s callouts',
+    (kind) => {
+      const md = `> [!${kind}]\n> Alert body for **${kind}**.`
+      editor = new Editor({
+        extensions: createEditorExtensions(),
+        content: md,
+        contentType: 'markdown',
+      })
+
+      const html = generateHTML(editor.getJSON(), createEditorExtensions())
+      expect(html).toContain(`data-callout="${kind}"`)
+      expect(html).toContain(`callout-${kind.toLowerCase()}`)
+      expect(exportStylesFor(html)).toContain('blockquote.callout')
+
+      const serialized = editor.getMarkdown()
+      expect(serialized).toContain(`> [!${kind}]`)
+      expect(serialized).toContain(`Alert body for **${kind}**.`)
+    },
+  )
+
+  it('keeps standard blockquotes untouched', () => {
+    editor = new Editor({
+      extensions: createEditorExtensions(),
+      content: '> Normal quote',
+      contentType: 'markdown',
+    })
+    const html = generateHTML(editor.getJSON(), createEditorExtensions())
+    expect(html).not.toContain('data-callout')
+    expect(editor.getMarkdown()).toBe('> Normal quote')
+  })
+})
+
+describe('mermaid diagrams', () => {
+  it('toggles between preview and source edit and inlines rendered SVG on HTML export', async () => {
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    editor = new Editor({
+      element: host,
+      extensions: createEditorExtensions(),
+      content: '```mermaid\ngraph TD\n  A-->B\n```',
+      contentType: 'markdown',
+    })
+
+    const toggleBtn = host.querySelector<HTMLButtonElement>('.code-block-mermaid-toggle')!
+    expect(toggleBtn.hidden).toBe(false)
+    expect(toggleBtn.textContent).toBe('编辑源码')
+
+    await new Promise((r) => setTimeout(r, 20))
+    const preview = host.querySelector<HTMLElement>('.mermaid-preview')!
+    expect(preview.hidden).toBe(false)
+    expect(preview.innerHTML).toContain('data-mermaid="ok"')
+
+    toggleBtn.click()
+    expect(toggleBtn.textContent).toBe('预览图表')
+    expect(preview.hidden).toBe(true)
+
+    const rawHtml = generateHTML(editor.getJSON(), createEditorExtensions())
+    const exported = await inlineMermaidDiagramsInHtml(rawHtml)
+    expect(exported).toContain('<div class="mermaid-export"><svg data-mermaid="ok">')
+    expect(exportStylesFor(exported)).toContain('.mermaid-export')
+
+    host.remove()
   })
 })

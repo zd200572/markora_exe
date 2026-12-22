@@ -2,16 +2,28 @@ import { Component, type ReactNode } from 'react'
 import { EditorContent, useEditor } from '@tiptap/react'
 import { encodeHtmlEntities, generateHTML } from '@tiptap/core'
 import {
-  Bold, Braces, Code2, Code, Eye, FilePlus2, Files,
-  FileText, Focus, FolderOpen, FolderTree, Heading1, Heading2, Heading3, Import, Info, Italic, Link, List,
+  Bold, Braces, Code2, Code, Copy, Eye, FilePlus2, Files,
+  FileText, Focus, FolderOpen, FolderTree, Heading1, Heading2, Heading3, History, Import, Info, Italic, Link, List,
   Highlighter, ListOrdered, ListTree, Minus, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Palette, Pencil, Printer, Quote, Redo2, RefreshCw, Save, Search, Sigma, Smile, Strikethrough, Subscript, Superscript, Table2, TextCursorInput, Trash2, Undo2, X,
   Settings, Underline,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { buildFileTree, classifyExternalChange, createNote, displayDate, flattenTree, getOutline, getWordCount, isFileDirty, noteFromFile, titleFromPath, type Note, WELCOME_NOTE } from './model'
-import { clearNativeDraft, exportHtmlFile, isDesktop, loadNativeDraft, markFrontendReady, normalizeDocPath, onMenuAction, onNativeCloseRequested, onNativeDocumentOpened, onToast, openNativeDocument, openNativeWorkspace, openExportInBrowser, quitNativeApp, readExternalDocument, readNativeWorkspaceDocument, refreshNativeWorkspace, revealNativeDocument, saveNativeDocument, saveNativeDraft, startWindowDrag, syncThemeMenu, takePendingDocuments, takeStartupDocuments, type OpenedDocument, type Workspace } from './native'
-import { commitMarkdownSourceEdit, createEditorExtensions, getEditorOutline, isEditorUsable } from './editor'
+import { buildFileTree, classifyExternalChange, createNote, displayDate, flattenTree, getOutline, getReadingMinutes, getWordCount, isFileDirty, noteFromFile, titleFromPath, type Note, WELCOME_NOTE } from './model'
+import { clearNativeDraft, exportHtmlFile, isDesktop, listDocumentSnapshots, loadNativeDraft, markFrontendReady, normalizeDocPath, onMenuAction, onNativeCloseRequested, onNativeDocumentOpened, onToast, openNativeDocument, openNativeWorkspace, openExportInBrowser, quitNativeApp, readDocumentSnapshot, readExternalDocument, readNativeWorkspaceDocument, refreshNativeWorkspace, revealNativeDocument, saveNativeDocument, saveNativeDraft, savePastedImage, searchNativeWorkspace, startWindowDrag, syncThemeMenu, takePendingDocuments, takeStartupDocuments, type OpenedDocument, type SnapshotDetail, type SnapshotMeta, type Workspace, type WorkspaceSearchMatch } from './native'
+import {
+  clearSearchHighlight,
+  commitMarkdownSourceEdit,
+  createEditorExtensions,
+  findDocumentMatches,
+  findTextMatches,
+  getEditorOutline,
+  getSearchHighlightState,
+  isEditorUsable,
+  setSearchHighlight,
+} from './editor'
 import { exportStylesFor } from './export-styles'
+import { inlineMermaidDiagramsInHtml } from './mermaid-render'
+import { copyRichTextToClipboard } from './rich-copy'
 
 class ErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
   state: { error: Error | null } = { error: null }
@@ -56,6 +68,43 @@ function loadNotes(): Note[] {
   }
 }
 
+function computeLineDiff(snapshotText: string, currentText: string): Array<{ type: 'same' | 'added' | 'removed'; text: string }> {
+  const a = snapshotText.split('\n')
+  const b = currentText.split('\n')
+  const maxLines = 400
+  if (a.length > maxLines || b.length > maxLines) {
+    const out: Array<{ type: 'same' | 'added' | 'removed'; text: string }> = []
+    for (const line of a.slice(0, 120)) out.push({ type: 'removed', text: line })
+    for (const line of b.slice(0, 120)) out.push({ type: 'added', text: line })
+    return out
+  }
+  const dp: number[][] = Array.from({ length: a.length + 1 }, () => new Array<number>(b.length + 1).fill(0))
+  for (let i = a.length - 1; i >= 0; i -= 1) {
+    for (let j = b.length - 1; j >= 0; j -= 1) {
+      dp[i][j] = a[i] === b[j] ? 1 + dp[i + 1][j + 1] : Math.max(dp[i + 1][j], dp[i][j + 1])
+    }
+  }
+  const ops: Array<{ type: 'same' | 'added' | 'removed'; text: string }> = []
+  let i = 0
+  let j = 0
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      ops.push({ type: 'same', text: a[i] })
+      i += 1
+      j += 1
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      ops.push({ type: 'removed', text: a[i] })
+      i += 1
+    } else {
+      ops.push({ type: 'added', text: b[j] })
+      j += 1
+    }
+  }
+  while (i < a.length) ops.push({ type: 'removed', text: a[i++] })
+  while (j < b.length) ops.push({ type: 'added', text: b[j++] })
+  return ops
+}
+
 // 把底层异常翻译成用户看得懂的提示，同时保留原始信息便于排查
 function describeSaveError(error?: string): string {
   if (!error) return '未知错误'
@@ -81,13 +130,26 @@ function App() {
   const [saved, setSaved] = useState(true)
   const [message, setMessage] = useState('')
   const [richOutline, setRichOutline] = useState<ReturnType<typeof getOutline>>([])
+  const [activeOutlineIndex, setActiveOutlineIndex] = useState<number>(-1)
+  const [selectedWords, setSelectedWords] = useState<number>(0)
   const [workspace, setWorkspace] = useState<Workspace | null>(null)
+  const [workspaceSearchMode, setWorkspaceSearchMode] = useState<'filename' | 'content'>('filename')
+  const [workspaceCaseSensitive, setWorkspaceCaseSensitive] = useState(false)
+  const [workspaceResults, setWorkspaceResults] = useState<WorkspaceSearchMatch[]>([])
+  const [workspaceSearchTruncated, setWorkspaceSearchTruncated] = useState(false)
+  const [workspaceSearching, setWorkspaceSearching] = useState(false)
   const [externalConflicts, setExternalConflicts] = useState<Set<string>>(() => new Set())
   const [externalPrompt, setExternalPrompt] = useState<{ path: string; diskMarkdown: string } | null>(null)
   const externalPromptRef = useRef<{ path: string; diskMarkdown: string } | null>(null)
   const externalConflictsRef = useRef(externalConflicts)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const imageInputRef = useRef<HTMLInputElement>(null)
+  const findInputRef = useRef<HTMLInputElement>(null)
+  const sidebarSearchRef = useRef<HTMLInputElement>(null)
+  const pendingSearchJumpRef = useRef<{ path: string; query: string; caseSensitive: boolean } | null>(null)
+  const sourceEditorRef = useRef<HTMLTextAreaElement>(null)
+  const paperWrapRef = useRef<HTMLElement>(null)
+  const sourceFindIndexRef = useRef<number>(-1)
   const editorRef = useRef<ReturnType<typeof useEditor> | null>(null)
   const active = notes.find((note) => note.id === activeId) ?? notes[0]
   const notesRef = useRef(notes)
@@ -205,6 +267,10 @@ function App() {
  const [zoom, setZoom] = useState(() => parseFloat(localStorage.getItem('typedown.zoom') ?? '1') || 1)
 
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [historySnapshots, setHistorySnapshots] = useState<SnapshotMeta[]>([])
+  const [selectedSnapshot, setSelectedSnapshot] = useState<SnapshotDetail | null>(null)
+  const [historyLoading, setHistoryLoading] = useState(false)
   const [closeConfirmationOpen, setCloseConfirmationOpen] = useState(false)
   const [moreMenu, setMoreMenu] = useState(false)
   const [editingTitle, setEditingTitle] = useState(false)
@@ -391,8 +457,71 @@ function App() {
     }
   }, [editor, typewriterMode])
 
+  useEffect(() => {
+    if (sourceMode || !isEditorUsable(editor)) {
+      if (!sourceMode) setSelectedWords(0)
+      return
+    }
+    const syncSelectionWords = () => {
+      if (!isEditorUsable(editor)) return
+      const { selection } = editor.state
+      if (!selection || selection.empty) {
+        setSelectedWords(0)
+        return
+      }
+      const text = editor.state.doc.textBetween(selection.from, selection.to, '\n')
+      setSelectedWords(getWordCount(text))
+    }
+    syncSelectionWords()
+    editor.on('selectionUpdate', syncSelectionWords)
+    editor.on('update', syncSelectionWords)
+    return () => {
+      editor.off('selectionUpdate', syncSelectionWords)
+      editor.off('update', syncSelectionWords)
+    }
+  }, [editor, sourceMode])
+
+  useEffect(() => {
+    const container = paperWrapRef.current
+    if (!container || sourceMode || !isEditorUsable(editor)) {
+      if (sourceMode) setActiveOutlineIndex(-1)
+      return
+    }
+    let rafId = 0
+    const computeActiveOutline = () => {
+      rafId = 0
+      if (!isEditorUsable(editor) || !paperWrapRef.current) return
+      const headings = Array.from(editor.view.dom.querySelectorAll('h1,h2,h3,h4,h5,h6'))
+      if (headings.length === 0) {
+        setActiveOutlineIndex(-1)
+        return
+      }
+      const threshold = paperWrapRef.current.getBoundingClientRect().top + 110
+      let current = 0
+      for (let i = 0; i < headings.length; i += 1) {
+        if (headings[i].getBoundingClientRect().top <= threshold) {
+          current = i
+        } else {
+          break
+        }
+      }
+      setActiveOutlineIndex(current)
+    }
+    const onScroll = () => {
+      if (rafId) return
+      rafId = window.requestAnimationFrame(computeActiveOutline)
+    }
+    computeActiveOutline()
+    container.addEventListener('scroll', onScroll, { passive: true })
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId)
+      container.removeEventListener('scroll', onScroll)
+    }
+  }, [active?.id, editor, richOutline, sourceMode])
+
   function jumpToHeading(index: number) {
     if (!isEditorUsable(editor)) return
+    setActiveOutlineIndex(index)
     const heading = editor.view.dom.querySelectorAll('h1,h2,h3,h4,h5,h6').item(index)
     heading?.scrollIntoView({ behavior: 'smooth', block: 'center' })
   }
@@ -553,6 +682,64 @@ function App() {
     }
   }
 
+  async function openWorkspaceSearchMatch(match: WorkspaceSearchMatch) {
+    pendingSearchJumpRef.current = {
+      path: match.path,
+      query: search,
+      caseSensitive: workspaceCaseSensitive,
+    }
+    await openWorkspaceFile(match.path)
+  }
+
+  useEffect(() => {
+    if (sidebarTab !== 'workspace' || workspaceSearchMode !== 'content' || !workspace) {
+      setWorkspaceResults([])
+      setWorkspaceSearchTruncated(false)
+      setWorkspaceSearching(false)
+      return
+    }
+    const query = search.trim()
+    if (!query) {
+      setWorkspaceResults([])
+      setWorkspaceSearchTruncated(false)
+      setWorkspaceSearching(false)
+      return
+    }
+    let cancelled = false
+    setWorkspaceSearching(true)
+    const timer = window.setTimeout(() => {
+      void searchNativeWorkspace(workspace.root, search, workspaceCaseSensitive, 200).then((res) => {
+        if (cancelled) return
+        setWorkspaceSearching(false)
+        if (!res.ok) {
+          setWorkspaceResults([])
+          setWorkspaceSearchTruncated(false)
+          if (res.error) setMessage(res.error)
+          return
+        }
+        setWorkspaceResults(res.matches)
+        setWorkspaceSearchTruncated(res.truncated)
+      })
+    }, 180)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [search, sidebarTab, workspace, workspaceCaseSensitive, workspaceSearchMode])
+
+  useEffect(() => {
+    const pending = pendingSearchJumpRef.current
+    if (!pending || !active?.filePath) return
+    if (normalizeDocPath(active.filePath) !== normalizeDocPath(pending.path)) return
+    pendingSearchJumpRef.current = null
+    setFindReplace((prev) => ({
+      ...prev,
+      visible: true,
+      query: pending.query,
+      caseSensitive: pending.caseSensitive,
+    }))
+  }, [active?.filePath, active?.markdown])
+
   function currentMarkdown() {
     const instance = editorRef.current
     if (!sourceMode && isEditorUsable(instance)) {
@@ -691,9 +878,46 @@ function App() {
     event.target.value = ''
   }
 
-  function exportPdf() {
+  async function openHistoryPanel() {
+    if (!active?.filePath || !isDesktop()) {
+      setMessage('请先将文稿保存到本地文件后查看历史快照')
+      return
+    }
+    setMoreMenu(false)
+    setHistoryOpen(true)
+    setHistoryLoading(true)
+    setSelectedSnapshot(null)
+    const list = await listDocumentSnapshots(active.filePath)
+    setHistorySnapshots(list)
+    if (list.length > 0) {
+      const detail = await readDocumentSnapshot(active.filePath, list[0].id)
+      setSelectedSnapshot(detail)
+    }
+    setHistoryLoading(false)
+  }
+
+  async function selectHistorySnapshot(snapshotId: string) {
+    if (!active?.filePath) return
+    const detail = await readDocumentSnapshot(active.filePath, snapshotId)
+    if (detail) setSelectedSnapshot(detail)
+  }
+
+  function restoreHistorySnapshot() {
+    if (!selectedSnapshot || !active) return
+    const content = selectedSnapshot.contents
+    if (!sourceMode && isEditorUsable(editor)) {
+      editor.commands.setContent(content, { contentType: 'markdown', emitUpdate: false })
+      setRichOutline(getEditorOutline(editor))
+    }
+    updateActive({ markdown: content })
+    setHistoryOpen(false)
+    setMessage('已恢复所选历史快照，保存后将写入文件')
+  }
+
+  async function exportPdf() {
     if (!active) return
-    const html = renderMarkdownToHtml(currentMarkdown())
+    const rawHtml = renderMarkdownToHtml(currentMarkdown())
+    const html = await inlineMermaidDiagramsInHtml(rawHtml)
     const document_ = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>${encodeHtmlEntities(active.title)}</title><style>body{max-width:780px;margin:40px auto;padding:0 24px;font-family:"Noto Serif SC",Georgia,serif;font-size:16px;line-height:1.85;color:#333}h1{font-size:2em;border-bottom:1px solid #eee;padding-bottom:.3em}h2{font-size:1.4em;border-bottom:1px solid #eee;padding-bottom:.25em}a{color:#b65b3e}blockquote{border-left:4px solid #b65b3e;padding-left:1.2em;color:#666;font-style:italic}code{background:#f6f6f6;padding:.2em .4em;border-radius:3px;color:#c7254e;font-family:"DM Mono",monospace;font-size:.85em}pre{background:#0d1117;color:#e6edf3;border-radius:6px;padding:16px;overflow:auto}img{max-width:100%}table{border-collapse:collapse}th,td{border:1px solid #ddd;padding:.5em .7em}th{background:#f7f7f7}mark{background:#fffd72;padding:.1em .2em;border-radius:2px}sub,sup{font-size:.75em}
 @media print {
   body { max-width: 100%; margin: 0; padding: 20px; }
@@ -713,9 +937,10 @@ window.addEventListener('load', function() {
     )
   }
 
-  function exportHtml() {
+  async function exportHtml() {
     if (!active) return
-    const html = renderMarkdownToHtml(currentMarkdown())
+    const rawHtml = renderMarkdownToHtml(currentMarkdown())
+    const html = await inlineMermaidDiagramsInHtml(rawHtml)
     const full = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -740,6 +965,18 @@ ${html}
       (path) => path && setMessage(`已导出 HTML 文件${typeof path === 'string' && path.includes('.') ? '：' + path.split(/[/\\\\]/).pop() : ''}`),
       (error) => setMessage(`导出失败：${String(error)}`),
     )
+  }
+
+  async function copyRichText() {
+    if (!active) return
+    const md = currentMarkdown()
+    const rawHtml = renderMarkdownToHtml(md)
+    if (!rawHtml) {
+      setMessage('当前环境无法生成富文本')
+      return
+    }
+    const ok = await copyRichTextToClipboard(rawHtml, md)
+    setMessage(ok ? '已复制为富文本（可直接粘贴至公众号/飞书/知乎）' : '复制富文本失败')
   }
 
   function renderMarkdownToHtml(markdown: string): string {
@@ -795,15 +1032,41 @@ ${html}
     imageInputRef.current?.click()
   }
 
+  function insertImageFile(file: File, alt?: string) {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const dataUrl = String(reader.result ?? '')
+      if (!dataUrl) return
+      const docPath = activeRef.current?.filePath
+      if (docPath && isDesktop()) {
+        const hint = file.name || `image.${file.type.split('/')[1]?.replace('svg+xml', 'svg') || 'png'}`
+        void savePastedImage(docPath, hint, dataUrl).then((res) => {
+          const currentEditor = editorRef.current
+          if (!isEditorUsable(currentEditor)) return
+          if (res.ok && res.relativePath) {
+            currentEditor.chain().focus().setImage({ src: res.relativePath, ...(alt ? { alt } : {}) }).run()
+            setMessage('图片已保存至 ./assets/')
+            return
+          }
+          currentEditor.chain().focus().setImage({ src: dataUrl, ...(alt ? { alt } : {}) }).run()
+          if (res.error && res.error !== 'UNSUPPORTED') setMessage(`本地保存图片失败，已内嵌：${res.error}`)
+        })
+        return
+      }
+      const currentEditor = editorRef.current
+      if (!isEditorUsable(currentEditor)) return
+      currentEditor.chain().focus().setImage({ src: dataUrl, ...(alt ? { alt } : {}) }).run()
+      if (isDesktop() && !docPath) {
+        setMessage('文稿未保存，图片暂以内嵌方式插入')
+      }
+    }
+    reader.readAsDataURL(file)
+  }
+
   function insertImageFromFile(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0]
     if (!file || !editor) return
-    const reader = new FileReader()
-    reader.onload = () => {
-      const currentEditor = editorRef.current
-      if (isEditorUsable(currentEditor)) currentEditor.chain().focus().setImage({ src: String(reader.result), alt: file.name }).run()
-    }
-    reader.readAsDataURL(file)
+    insertImageFile(file, file.name)
     event.target.value = ''
   }
 
@@ -842,12 +1105,7 @@ ${html}
         event.preventDefault()
         const file = item.getAsFile()
         if (!file || !editor) return
-        const reader = new FileReader()
-        reader.onload = () => {
-          const currentEditor = editorRef.current
-          if (isEditorUsable(currentEditor)) currentEditor.chain().focus().setImage({ src: String(reader.result) }).run()
-        }
-        reader.readAsDataURL(file)
+        insertImageFile(file)
         return
       }
     }
@@ -860,105 +1118,321 @@ ${html}
       if (file.type.startsWith('image/')) {
         event.preventDefault()
         if (!isEditorUsable(editor)) return
-        const reader = new FileReader()
-        reader.onload = () => {
-          const currentEditor = editorRef.current
-          if (isEditorUsable(currentEditor)) currentEditor.chain().focus().setImage({ src: String(reader.result) }).run()
-        }
-        reader.readAsDataURL(file)
+        insertImageFile(file, file.name)
         return
       }
     }
   }
 
-  function findInDocument() {
-    if (!editor || !findReplace.query) return
-    const { state } = editor
-    const rawQuery = findReplace.query
-    const needle = findReplace.caseSensitive ? rawQuery : rawQuery.toLowerCase()
-    const matches: Array<{ from: number; to: number }> = []
-
-    state.doc.descendants((node, pos) => {
-      if (!node.isText) return true
-      const text = node.text || ''
-      const haystack = findReplace.caseSensitive ? text : text.toLowerCase()
-      let index = haystack.indexOf(needle)
-      while (index >= 0) {
-        matches.push({ from: pos + index, to: pos + index + rawQuery.length })
-        index = haystack.indexOf(needle, index + Math.max(rawQuery.length, 1))
+  function scrollMatchIntoView(targetEditor: ReturnType<typeof useEditor>, pos: number) {
+    if (!isEditorUsable(targetEditor)) return
+    try {
+      const currentEl = targetEditor.view.dom.querySelector('.search-match-current') as HTMLElement | null
+      if (currentEl) {
+        currentEl.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+        return
       }
-      return true
+      const dom = targetEditor.view.domAtPos(pos).node
+      const el = (dom.nodeType === Node.TEXT_NODE ? dom.parentElement : dom) as HTMLElement | null
+      el?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+    } catch {
+      // 切换文档或快速编辑期间 DOM 位置可能暂未对齐
+    }
+  }
+
+  function openFindBar() {
+    setFindReplace((prev) => ({ ...prev, visible: true }))
+    window.setTimeout(() => {
+      findInputRef.current?.focus()
+      findInputRef.current?.select()
+    }, 0)
+  }
+
+  function closeFindBar() {
+    setFindReplace((prev) => (prev.visible ? { ...prev, visible: false } : prev))
+    setFindProgress(null)
+    sourceFindIndexRef.current = -1
+    if (isEditorUsable(editorRef.current)) {
+      clearSearchHighlight(editorRef.current)
+    }
+  }
+
+  const prevActiveIdRef = useRef(activeId)
+  useEffect(() => {
+    if (prevActiveIdRef.current === activeId) return
+    prevActiveIdRef.current = activeId
+    sourceFindIndexRef.current = -1
+    setFindProgress(null)
+    setFindReplace((prev) => (prev.visible ? { ...prev, visible: false } : prev))
+    if (isEditorUsable(editorRef.current)) {
+      clearSearchHighlight(editorRef.current)
+    }
+  }, [activeId])
+
+  useEffect(() => {
+    if (!isEditorUsable(editor)) return
+    const onTransaction = ({ transaction }: { transaction: { docChanged: boolean } }) => {
+      if (!transaction.docChanged) return
+      const searchState = getSearchHighlightState(editor)
+      if (!searchState || !searchState.active || !searchState.query) return
+      setFindProgress(searchState.matches.length > 0
+        ? { index: searchState.activeIndex + 1, total: searchState.matches.length }
+        : { index: 0, total: 0 })
+    }
+    editor.on('transaction', onTransaction)
+    return () => {
+      editor.off('transaction', onTransaction)
+    }
+  }, [editor])
+
+  useEffect(() => {
+    if (sourceMode) {
+      if (isEditorUsable(editor)) clearSearchHighlight(editor)
+      return
+    }
+    if (!isEditorUsable(editor)) return
+    if (!findReplace.visible || !findReplace.query) {
+      clearSearchHighlight(editor)
+      setFindProgress(null)
+      return
+    }
+    const matches = findDocumentMatches(editor.state.doc, findReplace.query, findReplace.caseSensitive)
+    const cursor = editor.state.selection.from
+    const nearest = matches.findIndex((match) => match.from >= cursor)
+    const activeIndex = matches.length === 0 ? -1 : (nearest >= 0 ? nearest : 0)
+    const nextState = setSearchHighlight(editor, {
+      active: true,
+      query: findReplace.query,
+      caseSensitive: findReplace.caseSensitive,
+      activeIndex,
     })
+    const resolvedIndex = nextState?.activeIndex ?? activeIndex
+    setFindProgress(matches.length > 0
+      ? { index: resolvedIndex + 1, total: matches.length }
+      : { index: 0, total: 0 })
+    if (matches.length > 0 && resolvedIndex >= 0) {
+      scrollMatchIntoView(editor, matches[resolvedIndex].from)
+    }
+  }, [editor, findReplace.caseSensitive, findReplace.query, findReplace.visible, sourceMode])
+
+  useEffect(() => {
+    if (!sourceMode) return
+    if (!findReplace.visible || !findReplace.query) {
+      sourceFindIndexRef.current = -1
+      setFindProgress(null)
+      return
+    }
+    const matches = findTextMatches(active?.markdown ?? '', findReplace.query, findReplace.caseSensitive)
+    if (matches.length === 0) {
+      sourceFindIndexRef.current = -1
+      setFindProgress({ index: 0, total: 0 })
+      return
+    }
+    const clamped = sourceFindIndexRef.current >= 0 && sourceFindIndexRef.current < matches.length
+      ? sourceFindIndexRef.current
+      : 0
+    sourceFindIndexRef.current = clamped
+    setFindProgress({ index: clamped + 1, total: matches.length })
+  }, [active?.markdown, findReplace.caseSensitive, findReplace.query, findReplace.visible, sourceMode])
+
+  function findInDocument(direction: 1 | -1 = 1) {
+    if (!findReplace.query) return
+
+    if (sourceMode) {
+      const text = active?.markdown ?? ''
+      const matches = findTextMatches(text, findReplace.query, findReplace.caseSensitive)
+      if (matches.length === 0) {
+        sourceFindIndexRef.current = -1
+        setFindProgress({ index: 0, total: 0 })
+        setMessage('未找到匹配内容')
+        return
+      }
+      const currentIndex = sourceFindIndexRef.current
+      const nextIndex = currentIndex >= 0 && currentIndex < matches.length
+        ? (currentIndex + direction + matches.length) % matches.length
+        : (direction > 0 ? 0 : matches.length - 1)
+      sourceFindIndexRef.current = nextIndex
+      const target = matches[nextIndex]
+      setFindProgress({ index: nextIndex + 1, total: matches.length })
+      const textarea = sourceEditorRef.current
+      if (textarea) {
+        textarea.focus()
+        textarea.setSelectionRange(target.from, target.to)
+      }
+      return
+    }
+
+    if (!isEditorUsable(editor)) return
+    const currentState = getSearchHighlightState(editor)
+    const matches = currentState?.active && currentState.query === findReplace.query && currentState.caseSensitive === findReplace.caseSensitive
+      ? currentState.matches
+      : findDocumentMatches(editor.state.doc, findReplace.query, findReplace.caseSensitive)
 
     if (matches.length === 0) {
-      setFindProgress(null)
+      setSearchHighlight(editor, {
+        active: true,
+        query: findReplace.query,
+        caseSensitive: findReplace.caseSensitive,
+        activeIndex: -1,
+      })
+      setFindProgress({ index: 0, total: 0 })
       setMessage('未找到匹配内容')
       return
     }
 
-    // 从当前选区之后继续找，到文档末尾后循环回开头
-    const startAt = state.selection.empty ? state.selection.from : state.selection.to
-    let nextIndex = matches.findIndex((match) => match.from >= startAt)
-    if (nextIndex === -1) nextIndex = 0
-    const target = matches[nextIndex]
-
-    editor.chain().focus().setTextSelection({ from: target.from, to: target.to }).run()
-    setFindProgress({ index: nextIndex + 1, total: matches.length })
-
-    const dom = editor.view.domAtPos(target.from).node
-    const el = (dom.nodeType === Node.TEXT_NODE ? dom.parentElement : dom) as HTMLElement | null
-    el?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    const currentIndex = currentState?.activeIndex ?? -1
+    const nextIndex = currentIndex >= 0 && currentIndex < matches.length
+      ? (currentIndex + direction + matches.length) % matches.length
+      : (direction > 0 ? 0 : matches.length - 1)
+    const nextState = setSearchHighlight(editor, {
+      active: true,
+      query: findReplace.query,
+      caseSensitive: findReplace.caseSensitive,
+      activeIndex: nextIndex,
+    })
+    const resolvedIndex = nextState?.activeIndex ?? nextIndex
+    const target = matches[resolvedIndex] ?? matches[0]
+    setFindProgress({ index: resolvedIndex + 1, total: matches.length })
+    if (target) scrollMatchIntoView(editor, target.from)
   }
 
   function replaceInDocument() {
-    if (!editor || !findReplace.query) return
-    const { selection } = editor.state
-    if (selection && !selection.empty) {
-      const selected = editor.state.doc.textBetween(selection.from, selection.to, '\n')
-      const searchStr = findReplace.caseSensitive ? selected : selected.toLowerCase()
-      const queryStr = findReplace.caseSensitive ? findReplace.query : findReplace.query.toLowerCase()
-      if (searchStr === queryStr) {
-        editor.chain().focus().insertContent(findReplace.replacement).run()
+    if (!findReplace.query) return
+
+    if (sourceMode) {
+      const text = active?.markdown ?? ''
+      const matches = findTextMatches(text, findReplace.query, findReplace.caseSensitive)
+      if (matches.length === 0) {
+        sourceFindIndexRef.current = -1
+        setFindProgress({ index: 0, total: 0 })
+        setMessage('未找到匹配内容')
+        return
       }
+      const currentIndex = sourceFindIndexRef.current >= 0 && sourceFindIndexRef.current < matches.length
+        ? sourceFindIndexRef.current
+        : 0
+      const target = matches[currentIndex]
+      const updatedText = text.slice(0, target.from) + findReplace.replacement + text.slice(target.to)
+      const afterPos = target.from + findReplace.replacement.length
+      updateActive({ markdown: updatedText })
+      const nextMatches = findTextMatches(updatedText, findReplace.query, findReplace.caseSensitive)
+      if (nextMatches.length === 0) {
+        sourceFindIndexRef.current = -1
+        setFindProgress({ index: 0, total: 0 })
+        return
+      }
+      const foundNext = nextMatches.findIndex((match) => match.from >= afterPos)
+      const nextIndex = foundNext >= 0 ? foundNext : 0
+      sourceFindIndexRef.current = nextIndex
+      setFindProgress({ index: nextIndex + 1, total: nextMatches.length })
+      const nextTarget = nextMatches[nextIndex]
+      window.setTimeout(() => {
+        const textarea = sourceEditorRef.current
+        if (textarea) {
+          textarea.focus()
+          textarea.setSelectionRange(nextTarget.from, nextTarget.to)
+        }
+      }, 0)
+      return
     }
-    findInDocument()
+
+    if (!isEditorUsable(editor)) return
+    const currentState = getSearchHighlightState(editor)
+    const matches = currentState?.active && currentState.query === findReplace.query && currentState.caseSensitive === findReplace.caseSensitive
+      ? currentState.matches
+      : findDocumentMatches(editor.state.doc, findReplace.query, findReplace.caseSensitive)
+
+    if (matches.length === 0) {
+      setFindProgress({ index: 0, total: 0 })
+      setMessage('未找到匹配内容')
+      return
+    }
+
+    const currentIndex = currentState && currentState.activeIndex >= 0 && currentState.activeIndex < matches.length
+      ? currentState.activeIndex
+      : 0
+    const target = matches[currentIndex]
+    const replacement = findReplace.replacement
+
+    const tr = editor.state.tr
+    if (replacement) tr.insertText(replacement, target.from, target.to)
+    else tr.delete(target.from, target.to)
+    editor.view.dispatch(tr)
+
+    const afterPos = target.from + replacement.length
+    const updatedMatches = getSearchHighlightState(editor)?.matches
+      ?? findDocumentMatches(editor.state.doc, findReplace.query, findReplace.caseSensitive)
+    if (updatedMatches.length === 0) {
+      setSearchHighlight(editor, {
+        active: true,
+        query: findReplace.query,
+        caseSensitive: findReplace.caseSensitive,
+        activeIndex: -1,
+      })
+      setFindProgress({ index: 0, total: 0 })
+      return
+    }
+
+    const foundNext = updatedMatches.findIndex((match) => match.from >= afterPos)
+    const nextIndex = foundNext >= 0 ? foundNext : 0
+    setSearchHighlight(editor, {
+      active: true,
+      query: findReplace.query,
+      caseSensitive: findReplace.caseSensitive,
+      activeIndex: nextIndex,
+    })
+    setFindProgress({ index: nextIndex + 1, total: updatedMatches.length })
+    scrollMatchIntoView(editor, updatedMatches[nextIndex].from)
   }
 
   function replaceAllInDocument() {
-    if (!editor || !findReplace.query) return
-    const { state } = editor
-    const rawQuery = findReplace.query
-    const needle = findReplace.caseSensitive ? rawQuery : rawQuery.toLowerCase()
-    const ranges: Array<{ from: number; to: number }> = []
+    if (!findReplace.query) return
 
-    state.doc.descendants((node, pos) => {
-      if (!node.isText) return true
-      const text = node.text || ''
-      const haystack = findReplace.caseSensitive ? text : text.toLowerCase()
-      let index = haystack.indexOf(needle)
-      while (index >= 0) {
-        ranges.push({ from: pos + index, to: pos + index + rawQuery.length })
-        index = haystack.indexOf(needle, index + Math.max(rawQuery.length, 1))
+    if (sourceMode) {
+      const text = active?.markdown ?? ''
+      const matches = findTextMatches(text, findReplace.query, findReplace.caseSensitive)
+      if (matches.length === 0) {
+        sourceFindIndexRef.current = -1
+        setFindProgress({ index: 0, total: 0 })
+        setMessage('未找到匹配内容')
+        return
       }
-      return true
-    })
+      let result = ''
+      let cursor = 0
+      for (const match of matches) {
+        result += text.slice(cursor, match.from) + findReplace.replacement
+        cursor = match.to
+      }
+      result += text.slice(cursor)
+      updateActive({ markdown: result })
+      const remaining = findTextMatches(result, findReplace.query, findReplace.caseSensitive)
+      sourceFindIndexRef.current = remaining.length > 0 ? 0 : -1
+      setFindProgress(remaining.length > 0 ? { index: 1, total: remaining.length } : { index: 0, total: 0 })
+      setMessage(`已替换 ${matches.length} 处匹配`)
+      return
+    }
+
+    if (!isEditorUsable(editor)) return
+    const ranges = findDocumentMatches(editor.state.doc, findReplace.query, findReplace.caseSensitive)
 
     if (ranges.length === 0) {
-      setFindProgress(null)
+      setFindProgress({ index: 0, total: 0 })
       setMessage('未找到匹配内容')
       return
     }
 
     // 单个事务内从后往前替换：只产生一步撤销，也不会误伤链接地址或代码块内容
-    const tr = state.tr
+    const tr = editor.state.tr
     const replacement = findReplace.replacement
     for (let i = ranges.length - 1; i >= 0; i -= 1) {
       const { from, to } = ranges[i]
-      if (replacement) tr.replaceWith(from, to, state.schema.text(replacement))
+      if (replacement) tr.insertText(replacement, from, to)
       else tr.delete(from, to)
     }
     editor.view.dispatch(tr)
-    setFindProgress({ index: 0, total: ranges.length })
+
+    const remaining = getSearchHighlightState(editor)?.matches ?? []
+    setFindProgress(remaining.length > 0 ? { index: 1, total: remaining.length } : { index: 0, total: 0 })
     setMessage(`已替换 ${ranges.length} 处匹配`)
   }
 
@@ -984,16 +1458,30 @@ ${html}
         event.preventDefault()
         void openDocument()
       }
-      if ((event.metaKey || event.ctrlKey) && event.key === 'f') {
+      if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === 'f') {
         event.preventDefault()
-        setFindReplace((prev) => ({ ...prev, visible: true }))
+        setSidebar(true)
+        setSidebarTab('workspace')
+        setWorkspaceSearchMode('content')
+        if (!workspace) {
+          setMessage('请先打开文件夹工作区以进行全文搜索')
+        }
+        window.setTimeout(() => {
+          sidebarSearchRef.current?.focus()
+          sidebarSearchRef.current?.select()
+        }, 0)
+        return
+      }
+      if ((event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === 'f') {
+        event.preventDefault()
+        openFindBar()
       }
       if ((event.metaKey || event.ctrlKey) && event.key === 'h') {
         event.preventDefault()
-        setFindReplace((prev) => ({ ...prev, visible: true }))
+        openFindBar()
       }
       if (event.key === 'Escape' && findReplace.visible) {
-        setFindReplace((prev) => ({ ...prev, visible: false }))
+        closeFindBar()
       }
       if ((event.metaKey || event.ctrlKey) && event.key === '1') {
         event.preventDefault()
@@ -1251,8 +1739,8 @@ ${html}
       case 'save': void saveDocument(false); break
       case 'save_as': void saveDocument(true); break
       case 'import': fileInputRef.current?.click(); break
-      case 'export_html': exportHtml(); break
-      case 'export_pdf': exportPdf(); break
+      case 'export_html': void exportHtml(); break
+      case 'export_pdf': void exportPdf(); break
       case 'open_workspace': void chooseWorkspace(); break
       case 'reveal':
         if (active?.filePath) void revealNativeDocument(active.filePath)
@@ -1260,8 +1748,8 @@ ${html}
         break
       case 'undo': if (isEditorUsable(editor)) editor.chain().focus().undo().run(); break
       case 'redo': if (isEditorUsable(editor)) editor.chain().focus().redo().run(); break
-      case 'find': setFindReplace((p) => ({ ...p, visible: true })); break
-      case 'replace': setFindReplace((p) => ({ ...p, visible: true })); break
+      case 'find': openFindBar(); break
+      case 'replace': openFindBar(); break
       case 'clear_format': clearFormat(); break
       case 'h1': if (isEditorUsable(editor)) editor.chain().focus().toggleHeading({ level: 1 }).run(); break
       case 'h2': if (isEditorUsable(editor)) editor.chain().focus().toggleHeading({ level: 2 }).run(); break
@@ -1385,6 +1873,7 @@ ${html}
   if (!active) return null
 
   const words = getWordCount(active.markdown)
+  const readingMinutes = getReadingMinutes(words)
   const externalConflict = Boolean(active.filePath && externalConflicts.has(active.filePath))
   const saveLabel = externalConflict ? '磁盘与本地均有修改' : fileDirty ? '有未保存修改' : active.filePath ? '文件已保存' : saved ? '已存入文稿库' : '正在保存…'
 
@@ -1439,8 +1928,10 @@ ${html}
                 <div className="more-separator" />
                 <button onClick={() => void openDocument()}><FolderOpen />打开文件</button>
                 <button onClick={() => void saveDocument()}><Save />保存</button>
-                <button onClick={exportHtml}><Braces />导出 HTML</button>
-                <button onClick={exportPdf}><Printer />导出 PDF</button>
+                <button onClick={() => void exportHtml()}><Braces />导出 HTML</button>
+                <button onClick={() => void exportPdf()}><Printer />导出 PDF</button>
+                <button onClick={() => { void copyRichText(); setMoreMenu(false) }}><Copy />复制为富文本（公众号）</button>
+                <button onClick={() => void openHistoryPanel()}><History />历史快照…</button>
                 <div className="more-separator" />
                 <button onClick={() => { setMessage('Markora — 宁静的本地优先 Markdown 编辑器'); setMoreMenu(false) }}><Info />关于 Markora</button>
               </div>
@@ -1458,7 +1949,7 @@ ${html}
           </div>
           <button title="新建文稿" onClick={addNote}><FilePlus2 /></button>
         </div>
-        <label className="search"><Search /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder={sidebarTab === 'files' ? '搜索文稿' : sidebarTab === 'workspace' ? '搜索工作区' : '筛选标题'} />{search && <button onClick={() => setSearch('')}><X /></button>}</label>
+        <label className="search"><Search /><input ref={sidebarSearchRef} value={search} onChange={(event) => setSearch(event.target.value)} placeholder={sidebarTab === 'files' ? '搜索文稿' : sidebarTab === 'workspace' ? (workspaceSearchMode === 'content' ? '全文搜索工作区 (Ctrl+Shift+F)' : '搜索工作区文件名') : '筛选标题'} />{search && <button onClick={() => setSearch('')}><X /></button>}</label>
         {sidebarTab === 'files' ? <div className="note-list">
           {filteredNotes.map((note) => (
             <article key={note.id} className={note.id === active.id ? 'selected' : ''} onClick={() => { currentMarkdown(); setActiveId(note.id) }}>
@@ -1468,21 +1959,63 @@ ${html}
             </article>
           ))}
         </div> : sidebarTab === 'workspace' ? <div className="workspace-files">
-          <div className="workspace-heading"><strong>{workspace?.name ?? '未打开文件夹'}</strong><button title="刷新工作区" onClick={() => void refreshWorkspace()}><RefreshCw /></button></div>
-          {flattenedTree.length ? flattenedTree.map(({ node, depth }) => {
-            if (node.file) {
-              return <button key={node.file.path} className={active.filePath === node.file.path ? 'selected' : ''} style={{ paddingLeft: `${12 + depth * 16}px` }} onClick={() => void openWorkspaceFile(node.file!.path)}>
-                <FileText /><span><strong>{node.file.title}</strong></span>
-              </button>
-            } else {
-              return <div key={`dir-${node.name}-${depth}`} className="workspace-folder" style={{ paddingLeft: `${12 + depth * 16}px` }}>
-                <FolderTree /><strong>{node.name}</strong>
+          <div className="workspace-heading">
+            <strong>{workspace?.name ?? '未打开文件夹'}</strong>
+            <div className="workspace-actions">
+              <div className="workspace-mode-toggle" role="group" aria-label="工作区搜索模式">
+                <button className={workspaceSearchMode === 'filename' ? 'active' : ''} onClick={() => setWorkspaceSearchMode('filename')} title="按文件名过滤">文件名</button>
+                <button className={workspaceSearchMode === 'content' ? 'active' : ''} onClick={() => setWorkspaceSearchMode('content')} title="全文搜索 (Ctrl+Shift+F)">全文</button>
               </div>
-            }
-          }) : <p>{workspace ? '没有匹配的 Markdown 文稿' : '选择一个文件夹作为工作区'}</p>}
+              {workspaceSearchMode === 'content' && (
+                <button className={workspaceCaseSensitive ? 'active' : ''} title="区分大小写" onClick={() => setWorkspaceCaseSensitive((v) => !v)}>Aa</button>
+              )}
+              <button title="刷新工作区" onClick={() => void refreshWorkspace()}><RefreshCw /></button>
+            </div>
+          </div>
+          {workspaceSearchMode === 'content' ? (
+            !workspace ? (
+              <p>选择一个文件夹作为工作区</p>
+            ) : !search.trim() ? (
+              <p>输入关键词在工作区内全文搜索（Ctrl+Shift+F）</p>
+            ) : workspaceSearching ? (
+              <p>正在搜索工作区…</p>
+            ) : workspaceResults.length ? (
+              <>
+                {workspaceResults.map((match, idx) => (
+                  <button
+                    key={`${match.path}:${match.line}:${match.column}:${idx}`}
+                    className={`workspace-search-hit ${active.filePath === match.path ? 'selected' : ''}`}
+                    onClick={() => void openWorkspaceSearchMatch(match)}
+                  >
+                    <FileText />
+                    <span>
+                      <strong>{match.title} <small>L{match.line}</small></strong>
+                      <small className="hit-path">{match.relativePath}</small>
+                      <small className="hit-preview">{match.preview}</small>
+                    </span>
+                  </button>
+                ))}
+                {workspaceSearchTruncated && <p className="workspace-search-note">仅显示前 {workspaceResults.length} 条匹配结果</p>}
+              </>
+            ) : (
+              <p>工作区内未找到匹配内容</p>
+            )
+          ) : (
+            flattenedTree.length ? flattenedTree.map(({ node, depth }) => {
+              if (node.file) {
+                return <button key={node.file.path} className={active.filePath === node.file.path ? 'selected' : ''} style={{ paddingLeft: `${12 + depth * 16}px` }} onClick={() => void openWorkspaceFile(node.file!.path)}>
+                  <FileText /><span><strong>{node.file.title}</strong></span>
+                </button>
+              } else {
+                return <div key={`dir-${node.name}-${depth}`} className="workspace-folder" style={{ paddingLeft: `${12 + depth * 16}px` }}>
+                  <FolderTree /><strong>{node.name}</strong>
+                </div>
+              }
+            }) : <p>{workspace ? '没有匹配的 Markdown 文稿' : '选择一个文件夹作为工作区'}</p>
+          )}
         </div> : <div className="outline-list">
           {outline.length ? outline.map((item) => (
-            <button key={`${item.index}-${item.text}`} style={{ paddingLeft: `${12 + (item.level - 1) * 14}px` }} onClick={() => jumpToHeading(item.index)}>
+            <button key={`${item.index}-${item.text}`} className={item.index === activeOutlineIndex ? 'active' : ''} style={{ paddingLeft: `${12 + (item.level - 1) * 14}px` }} onClick={() => jumpToHeading(item.index)}>
               <span>{item.text}</span><small>H{item.level}</small>
             </button>
           )) : <p>当前文稿没有标题</p>}
@@ -1528,14 +2061,28 @@ ${html}
           <button title="切换 Markdown 源码" onClick={toggleSourceMode} className={sourceMode ? 'active' : ''}>{sourceMode ? <Eye /> : <Braces />}</button>
           <button title="打开 Markdown 文件" onClick={() => void openDocument()}><FolderOpen /></button>
           <button title="保存 Markdown 文件" onClick={() => void saveDocument()} className={fileDirty || externalConflict ? 'save-dirty' : ''}><Save /></button>
-          <button title="导出 HTML" onClick={exportHtml}><Braces /></button>
-          <button title="导出 PDF" onClick={exportPdf}><Printer /></button>
+          <button title="导出 HTML" onClick={() => void exportHtml()}><Braces /></button>
+          <button title="导出 PDF" onClick={() => void exportPdf()}><Printer /></button>
         </nav>
 
-        <section className="paper-wrap">
+        <section ref={paperWrapRef} className="paper-wrap">
           <div className="paper">
             {sourceMode ? (
-              <textarea className="source-editor" value={active.markdown} onChange={(event) => updateActive({ markdown: event.target.value })} spellCheck={false} />
+              <textarea
+                ref={sourceEditorRef}
+                className="source-editor"
+                value={active.markdown}
+                onChange={(event) => updateActive({ markdown: event.target.value })}
+                onSelect={(event) => {
+                  const el = event.currentTarget
+                  if (el.selectionStart !== el.selectionEnd) {
+                    setSelectedWords(getWordCount(el.value.slice(el.selectionStart, el.selectionEnd)))
+                  } else {
+                    setSelectedWords(0)
+                  }
+                }}
+                spellCheck={false}
+              />
             ) : (
               <div onContextMenu={handleContextMenu} onPaste={pasteImage} onDrop={handleDrop}>
                 <EditorContent editor={editor} />
@@ -1550,8 +2097,9 @@ ${html}
             <button onClick={() => setTypewriterMode((value) => !value)} className={typewriterMode ? 'active' : ''}><TextCursorInput />打字机</button>
           </div>
           {active.filePath && <button className="file-path" title={active.filePath} onClick={() => void revealNativeDocument(active.filePath!)}>{active.filePath}</button>}
-          <span>{words} 字</span><i />
+          <span>{selectedWords > 0 ? `已选 ${selectedWords} 字 / 共 ${words} 字` : `${words} 字`}</span><i />
           <span>{active.markdown.length} 字符</span><i />
+          <span>{readingMinutes > 0 ? `预计阅读 ${readingMinutes} 分钟` : '预计阅读 < 1 分钟'}</span><i />
           <span>Markdown</span>
           {zoom !== 1 && <><i /><span>{Math.round(zoom * 100)}%</span></>}
         </footer>
@@ -1560,18 +2108,20 @@ ${html}
         <div className="find-replace">
           <div className="find-row">
             <input
+              ref={findInputRef}
               type="text"
               placeholder="查找"
               value={findReplace.query}
-              onChange={(e) => { setFindReplace((p) => ({ ...p, query: e.target.value })); setFindProgress(null) }}
-              onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); findInDocument() } }}
+              onChange={(e) => setFindReplace((p) => ({ ...p, query: e.target.value }))}
+              onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); findInDocument(e.shiftKey ? -1 : 1) } }}
               autoFocus
             />
-            <button title="查找下一个" onClick={findInDocument}>下一个</button>
+            <button title="查找上一个 (Shift+Enter)" onClick={() => findInDocument(-1)}>上一个</button>
+            <button title="查找下一个 (Enter)" onClick={() => findInDocument(1)}>下一个</button>
             {findProgress && (
-              <span className="find-progress">{findProgress.total > 0 ? `${findProgress.index} / ${findProgress.total}` : ''}</span>
+              <span className="find-progress">{`${findProgress.index} / ${findProgress.total}`}</span>
             )}
-            <button title="关闭" onClick={() => setFindReplace((p) => ({ ...p, visible: false }))}><X /></button>
+            <button title="关闭" onClick={closeFindBar}><X /></button>
           </div>
           <div className="replace-row">
             <input
@@ -1654,6 +2204,58 @@ ${html}
             ) : (
               <p className="quick-open-empty">没有匹配的文稿</p>
             )}
+          </div>
+        </div>
+      )}
+      {historyOpen && (
+        <div className="modal-backdrop" onClick={() => setHistoryOpen(false)}>
+          <div className="modal history-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2>历史快照时间轴</h2>
+              <button onClick={() => setHistoryOpen(false)}><X /></button>
+            </div>
+            <div className="modal-body history-body">
+              {historyLoading ? (
+                <p className="history-empty">正在加载历史快照…</p>
+              ) : historySnapshots.length === 0 ? (
+                <p className="history-empty">暂无历史快照（每次修改并保存文件时自动保留上一版本）</p>
+              ) : (
+                <div className="history-layout">
+                  <div className="history-list">
+                    {historySnapshots.map((snap) => (
+                      <button
+                        key={snap.id}
+                        className={selectedSnapshot?.id === snap.id ? 'active' : ''}
+                        onClick={() => void selectHistorySnapshot(snap.id)}
+                      >
+                        <strong>{new Date(snap.ts).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })}</strong>
+                        <small>{snap.chars} 字符 · {snap.preview || '空行'}</small>
+                      </button>
+                    ))}
+                  </div>
+                  <div className="history-diff">
+                    {selectedSnapshot ? (
+                      <>
+                        <div className="history-diff-header">
+                          <span>快照对比（绿：当前新增 / 红：快照旧内容）</span>
+                          <button className="primary" onClick={restoreHistorySnapshot}>恢复此快照</button>
+                        </div>
+                        <div className="history-diff-lines">
+                          {computeLineDiff(selectedSnapshot.contents, currentMarkdown()).map((line, index) => (
+                            <div key={index} className={`diff-line ${line.type}`}>
+                              <span>{line.type === 'added' ? '+' : line.type === 'removed' ? '-' : ' '}</span>
+                              <code>{line.text || ' '}</code>
+                            </div>
+                          ))}
+                        </div>
+                      </>
+                    ) : (
+                      <p className="history-empty">选择左侧快照查看差异</p>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}

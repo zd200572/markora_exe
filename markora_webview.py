@@ -7,6 +7,8 @@ native window (Edge/WebView2 via pywebview). Packaged with PyInstaller.
 from __future__ import annotations
 
 import atexit
+import base64
+import hashlib
 import json
 import mimetypes
 import os
@@ -30,7 +32,58 @@ APPDATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "
 os.makedirs(APPDATA_DIR, exist_ok=True)
 DRAFT_FILE = os.path.join(APPDATA_DIR, "draft.json")
 WEBVIEW_STORAGE_DIR = os.path.join(APPDATA_DIR, "webview")
+SNAPSHOT_LIMIT = 15
 APP_PORT = 18742
+
+
+def _snapshots_root() -> str:
+    return os.path.join(APPDATA_DIR, "snapshots")
+
+
+def _snapshot_dir_for(document_path: str) -> str:
+    key = hashlib.sha1(normalize_path(document_path).encode("utf-8")).hexdigest()[:16]
+    return os.path.join(_snapshots_root(), key)
+
+
+def _save_snapshot(document_path: str, previous_contents: str) -> None:
+    if not document_path or not previous_contents:
+        return
+    snap_dir = _snapshot_dir_for(document_path)
+    os.makedirs(snap_dir, exist_ok=True)
+    existing = sorted(
+        (name for name in os.listdir(snap_dir) if name.endswith(".json")),
+        reverse=True,
+    )
+    if existing:
+        try:
+            with open(os.path.join(snap_dir, existing[0]), "r", encoding="utf-8") as f:
+                latest = json.load(f)
+            if isinstance(latest, dict) and latest.get("contents") == previous_contents:
+                return
+        except Exception:
+            pass
+
+    ts = int(time.time() * 1000)
+    # 保证同一毫秒内连续保存也有严格递增的唯一编号
+    while os.path.exists(os.path.join(snap_dir, f"{ts}.json")):
+        ts += 1
+    snap_id = str(ts)
+    payload = {
+        "id": snap_id,
+        "ts": ts,
+        "path": document_path,
+        "chars": len(previous_contents),
+        "preview": previous_contents.strip().splitlines()[0][:80] if previous_contents.strip() else "",
+        "contents": previous_contents,
+    }
+    _atomic_write_text(os.path.join(snap_dir, f"{snap_id}.json"), json.dumps(payload, ensure_ascii=False))
+
+    all_snaps = sorted((name for name in os.listdir(snap_dir) if name.endswith(".json")), reverse=True)
+    for stale in all_snaps[SNAPSHOT_LIMIT:]:
+        try:
+            os.remove(os.path.join(snap_dir, stale))
+        except Exception:
+            pass
 
 
 def _read_file_text(path: str) -> str | None:
@@ -48,6 +101,22 @@ def _read_file_text(path: str) -> str | None:
             return f.read()
     except Exception:
         return None
+
+
+def _atomic_write_bytes(path: str, data: bytes) -> None:
+    """Write binary data through a sibling temp file + os.replace."""
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    fd, temp_path = tempfile.mkstemp(prefix=".markora-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(temp_path, path)
+    except Exception:
+        try:
+            os.remove(temp_path)
+        except Exception:
+            pass
+        raise
 
 
 def _atomic_write_text(path: str, contents: str) -> None:
@@ -172,6 +241,15 @@ class AssetScope:
             if key == root or key.startswith(root + os.sep):
                 return True
         return False
+
+    def is_known_document(self, path: str | None) -> bool:
+        if not path:
+            return False
+        key = normalize_path(path)
+        with self._lock:
+            if key in self._documents:
+                return True
+        return self.is_in_workspace(path)
 
     def resolve_asset(self, document_path: str, source: str) -> str | None:
         """Map a relative image reference to a real file, or None when not allowed."""
@@ -601,6 +679,14 @@ class DesktopAPI:
                 if current is not None and current != expected_contents:
                     return {"ok": False, "error": "EXTERNAL_DOCUMENT_CHANGED"}
 
+            if os.path.isfile(path):
+                try:
+                    previous_disk = _read_file_text(path)
+                    if previous_disk is not None and previous_disk != contents:
+                        _save_snapshot(path, previous_disk)
+                except Exception:
+                    pass
+
             _atomic_write_text(path, contents)
             ASSET_SCOPE.allow_document(path)
             return {"ok": True, "path": path}
@@ -618,9 +704,9 @@ class DesktopAPI:
 
     # ---- 工作区 ----
 
-    def _scan_workspace(self, root: str) -> dict:
+    def _iter_workspace_files(self, root: str):
         root_abs = os.path.abspath(root)
-        files: list[dict] = []
+        count = 0
         for current, dirs, names in os.walk(root_abs):
             depth = len(os.path.relpath(current, root_abs).split(os.sep)) - 1
             if depth >= WORKSPACE_DEPTH_LIMIT:
@@ -629,23 +715,72 @@ class DesktopAPI:
                 name for name in dirs
                 if not name.startswith(".") and name.lower() not in WORKSPACE_SKIP_DIRS
             ]
-            for name in names:
+            for name in sorted(names, key=str.lower):
                 if name.startswith("."):
                     continue
                 if os.path.splitext(name)[1].lower() not in WORKSPACE_DOC_EXTENSIONS:
                     continue
                 full = os.path.join(current, name)
-                files.append({
-                    "path": full,
-                    "relativePath": os.path.relpath(full, root_abs).replace(os.sep, "/"),
-                    "title": os.path.splitext(name)[0],
-                })
-                if len(files) >= WORKSPACE_FILE_LIMIT:
-                    break
-            if len(files) >= WORKSPACE_FILE_LIMIT:
-                break
+                yield full, os.path.relpath(full, root_abs).replace(os.sep, "/"), os.path.splitext(name)[0]
+                count += 1
+                if count >= WORKSPACE_FILE_LIMIT:
+                    return
+
+    def _scan_workspace(self, root: str) -> dict:
+        root_abs = os.path.abspath(root)
+        files = [
+            {"path": full, "relativePath": rel_path, "title": title}
+            for full, rel_path, title in self._iter_workspace_files(root_abs)
+        ]
         files.sort(key=lambda item: item["relativePath"].lower())
         return {"root": root_abs, "name": os.path.basename(root_abs) or root_abs, "files": files}
+
+    def search_workspace(self, root: str, query: str, case_sensitive: bool = False, limit: int = 200):
+        """Full-text search across authorized workspace markdown/text files."""
+        try:
+            if not root or not os.path.isdir(root) or not ASSET_SCOPE.is_workspace_root(root):
+                return {"ok": False, "error": "该目录不在已授权的工作区内", "matches": [], "truncated": False}
+            if not query or not isinstance(query, str):
+                return {"ok": True, "matches": [], "truncated": False}
+
+            max_hits = max(1, min(int(limit or 200), 1000))
+            needle = query if case_sensitive else query.lower()
+            matches: list[dict] = []
+            truncated = False
+
+            for full, rel_path, title in self._iter_workspace_files(root):
+                text = _read_file_text(full)
+                if not text:
+                    continue
+                for line_no, line in enumerate(text.splitlines(), start=1):
+                    haystack = line if case_sensitive else line.lower()
+                    col = haystack.find(needle)
+                    if col < 0:
+                        continue
+                    start = max(0, col - 24)
+                    end = min(len(line), col + len(query) + 48)
+                    snippet = line[start:end].strip()
+                    if start > 0:
+                        snippet = "…" + snippet
+                    if end < len(line):
+                        snippet = snippet + "…"
+                    matches.append({
+                        "path": full,
+                        "relativePath": rel_path,
+                        "title": title,
+                        "line": line_no,
+                        "column": col + 1,
+                        "preview": snippet,
+                    })
+                    if len(matches) >= max_hits:
+                        truncated = True
+                        break
+                if truncated:
+                    break
+
+            return {"ok": True, "matches": matches, "truncated": truncated}
+        except Exception as e:
+            return {"ok": False, "error": str(e), "matches": [], "truncated": False}
 
     def open_workspace(self):
         try:
@@ -692,6 +827,131 @@ class DesktopAPI:
             return True
         except Exception:
             return False
+
+    def list_snapshots(self, document_path: str | None):
+        try:
+            if not document_path:
+                return {"ok": True, "snapshots": []}
+            snap_dir = _snapshot_dir_for(document_path)
+            if not os.path.isdir(snap_dir):
+                return {"ok": True, "snapshots": []}
+            names = sorted((n for n in os.listdir(snap_dir) if n.endswith(".json")), reverse=True)
+            snapshots: list[dict] = []
+            for name in names[:SNAPSHOT_LIMIT]:
+                try:
+                    with open(os.path.join(snap_dir, name), "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    if isinstance(data, dict) and isinstance(data.get("id"), str):
+                        snapshots.append({
+                            "id": data["id"],
+                            "ts": data.get("ts", 0),
+                            "chars": data.get("chars", 0),
+                            "preview": data.get("preview", ""),
+                        })
+                except Exception:
+                    continue
+            return {"ok": True, "snapshots": snapshots}
+        except Exception as e:
+            return {"ok": False, "error": str(e), "snapshots": []}
+
+    def read_snapshot(self, document_path: str | None, snapshot_id: str | None):
+        try:
+            if not document_path or not snapshot_id or not re.fullmatch(r"\d+", snapshot_id):
+                return {"ok": False, "error": "无效的快照标识"}
+            snap_dir = _snapshot_dir_for(document_path)
+            target = os.path.join(snap_dir, f"{snapshot_id}.json")
+            if not os.path.isfile(target):
+                return {"ok": False, "error": "快照不存在"}
+            with open(target, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return {
+                "ok": True,
+                "snapshot": {
+                    "id": data["id"],
+                    "ts": data.get("ts", 0),
+                    "chars": data.get("chars", 0),
+                    "contents": data.get("contents", ""),
+                },
+            }
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def save_pasted_image(self, document_path: str | None, filename_hint: str | None, base64_data: str | None):
+        """Save pasted/dropped image bytes into `<doc_dir>/assets/` and return `./assets/<file>`."""
+        try:
+            if not document_path or not ASSET_SCOPE.is_known_document(document_path):
+                return {"ok": False, "error": "文档未保存或不在已授权范围内"}
+            if not base64_data or not isinstance(base64_data, str):
+                return {"ok": False, "error": "图片数据为空"}
+
+            payload = base64_data.strip()
+            mime_ext = ""
+            data_url_match = re.match(r"^data:image/([a-z0-9.+-]+);base64,(.*)$", payload, re.I | re.S)
+            if data_url_match:
+                subtype = data_url_match.group(1).lower()
+                payload = data_url_match.group(2)
+                subtype_map = {
+                    "png": ".png",
+                    "jpeg": ".jpg",
+                    "jpg": ".jpg",
+                    "gif": ".gif",
+                    "webp": ".webp",
+                    "svg+xml": ".svg",
+                    "svg": ".svg",
+                    "bmp": ".bmp",
+                    "x-icon": ".ico",
+                    "vnd.microsoft.icon": ".ico",
+                }
+                mime_ext = subtype_map.get(subtype, f".{subtype}")
+
+            hint_name = os.path.basename((filename_hint or "").strip())
+            hint_ext = os.path.splitext(hint_name)[1].lower() if hint_name else ""
+            if hint_ext:
+                if hint_ext not in IMAGE_EXTENSIONS:
+                    return {"ok": False, "error": f"不支持的图片格式：{hint_ext}"}
+                ext = hint_ext
+            elif mime_ext:
+                if mime_ext not in IMAGE_EXTENSIONS:
+                    return {"ok": False, "error": f"不支持的图片格式：{mime_ext}"}
+                ext = mime_ext
+            else:
+                ext = ".png"
+
+            try:
+                raw_bytes = base64.b64decode(re.sub(r"\s+", "", payload), validate=True)
+            except Exception:
+                return {"ok": False, "error": "无效的 Base64 图片数据"}
+
+            if not raw_bytes:
+                return {"ok": False, "error": "图片内容为空"}
+
+            doc_dir = os.path.dirname(os.path.realpath(document_path))
+            if not os.path.isdir(doc_dir):
+                return {"ok": False, "error": "文档目录不存在"}
+
+            assets_dir = os.path.join(doc_dir, "assets")
+            os.makedirs(assets_dir, exist_ok=True)
+            real_doc_dir = normalize_path(doc_dir)
+            real_assets_dir = normalize_path(os.path.realpath(assets_dir))
+            if real_assets_dir != real_doc_dir and not real_assets_dir.startswith(real_doc_dir + os.sep):
+                return {"ok": False, "error": "无效的资源目录"}
+
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            digest = hashlib.sha1(raw_bytes).hexdigest()[:8]
+            stem = f"{stamp}-{digest}"
+            filename = f"{stem}{ext}"
+            target = os.path.join(assets_dir, filename)
+            counter = 1
+            while os.path.exists(target):
+                filename = f"{stem}-{counter}{ext}"
+                target = os.path.join(assets_dir, filename)
+                counter += 1
+
+            _atomic_write_bytes(target, raw_bytes)
+            ASSET_SCOPE.allow_document(document_path)
+            return {"ok": True, "relativePath": f"./assets/{filename}", "path": target}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
 
 
 def main() -> int:

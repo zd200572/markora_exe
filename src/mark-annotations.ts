@@ -9,6 +9,23 @@ import type { Node as PMNode } from '@tiptap/pm/model'
 
 export type MarkRange = { from: number; to: number }
 
+export type InlineMarkKind = 'bold' | 'italic' | 'strike' | 'code' | 'highlight'
+
+type InlineMarkDescriptor = {
+  kind: InlineMarkKind
+  delimiter: string
+  removeLabel: string
+  title: string
+}
+
+const INLINE_MARKS: readonly InlineMarkDescriptor[] = [
+  { kind: 'bold', delimiter: '**', removeLabel: '取消加粗', title: '加粗格式：点击可取消或调整范围' },
+  { kind: 'italic', delimiter: '*', removeLabel: '取消斜体', title: '斜体格式：点击可取消或调整范围' },
+  { kind: 'strike', delimiter: '~~', removeLabel: '取消删除线', title: '删除线格式：点击可取消或调整范围' },
+  { kind: 'code', delimiter: '`', removeLabel: '取消行内代码', title: '行内代码：点击可取消或调整范围' },
+  { kind: 'highlight', delimiter: '==', removeLabel: '取消高亮', title: '高亮格式：点击可取消或调整范围' },
+]
+
 type SourceEdit = { from: number; to: number }
 
 type MarkerState = {
@@ -26,7 +43,7 @@ type SourceHandle = {
 }
 
 type MarkerSpec = {
-  kind: 'bold'
+  kind: InlineMarkKind
   edge: 'start' | 'end'
   from: number
   to: number
@@ -38,7 +55,6 @@ const handles = new WeakMap<Editor, SourceHandle>()
 let menu: HTMLElement | null = null
 let menuCleanup: (() => void) | null = null
 
-const BOLD = 'bold'
 const CODE = 'code'
 
 function nextFrame(callback: () => void) {
@@ -49,7 +65,7 @@ function nextFrame(callback: () => void) {
   setTimeout(callback, 0)
 }
 
-function boldRuns(state: EditorState): MarkRange[] {
+function markRuns(state: EditorState, kind: InlineMarkKind): MarkRange[] {
   const { from, to, empty } = state.selection
   const $from = state.doc.resolve(from)
   const $to = state.doc.resolve(to)
@@ -63,10 +79,10 @@ function boldRuns(state: EditorState): MarkRange[] {
 
   block.forEach((child, offset) => {
     const childFrom = start + offset
-    const bold = child.isText
-      && child.marks.some((mark) => mark.type.name === BOLD)
-      && !child.marks.some((mark) => mark.type.name === CODE)
-    if (!bold) {
+    const hasMark = child.isText
+      && child.marks.some((mark) => mark.type.name === kind)
+      && (kind === CODE || !child.marks.some((mark) => mark.type.name === CODE))
+    if (!hasMark) {
       current = null
       return
     }
@@ -113,7 +129,7 @@ function closeMenu() {
   menu = null
 }
 
-function openMenu(editor: Editor, run: MarkRange, anchor: HTMLElement) {
+function openMenu(editor: Editor, descriptor: InlineMarkDescriptor, run: MarkRange, anchor: HTMLElement) {
   closeMenu()
   if (typeof document === 'undefined') return
 
@@ -122,11 +138,11 @@ function openMenu(editor: Editor, run: MarkRange, anchor: HTMLElement) {
 
   const remove = document.createElement('button')
   remove.type = 'button'
-  remove.textContent = '取消加粗'
+  remove.textContent = descriptor.removeLabel
   remove.addEventListener('mousedown', (event) => event.preventDefault())
   remove.addEventListener('click', () => {
     closeMenu()
-    removeBoldRange(editor, run)
+    removeMarkRange(editor, descriptor.kind, run)
   })
 
   const edit = document.createElement('button')
@@ -164,13 +180,13 @@ function openMenu(editor: Editor, run: MarkRange, anchor: HTMLElement) {
   }
 }
 
-function createMarker(editor: Editor, run: MarkRange, edge: 'start' | 'end') {
+function createMarker(editor: Editor, descriptor: InlineMarkDescriptor, run: MarkRange, edge: 'start' | 'end') {
   const el = document.createElement('span')
-  el.className = 'md-mark md-mark-bold'
-  el.textContent = '**'
+  el.className = `md-mark md-mark-${descriptor.kind}`
+  el.textContent = descriptor.delimiter
   el.setAttribute('contenteditable', 'false')
   el.setAttribute('role', 'button')
-  el.title = '加粗格式：点击可取消或调整范围'
+  el.title = descriptor.title
   el.dataset.edge = edge
   el.addEventListener('mousedown', (event) => {
     event.preventDefault()
@@ -179,25 +195,27 @@ function createMarker(editor: Editor, run: MarkRange, edge: 'start' | 'end') {
   el.addEventListener('click', (event) => {
     event.preventDefault()
     event.stopPropagation()
-    openMenu(editor, run, el)
+    openMenu(editor, descriptor, run, el)
   })
   return el
 }
 
 function buildMarkDecorations(state: EditorState, editor: Editor): DecorationSet {
   const decorations: Decoration[] = []
-  for (const run of boldRuns(state)) {
-    const spec: MarkerSpec = { kind: 'bold', edge: 'start', from: run.from, to: run.to }
-    decorations.push(Decoration.widget(run.from, () => createMarker(editor, run, 'start'), {
-      side: -1,
-      key: 'bold-start-' + run.from,
-      marker: spec,
-    }))
-    decorations.push(Decoration.widget(run.to, () => createMarker(editor, run, 'end'), {
-      side: 1,
-      key: 'bold-end-' + run.to,
-      marker: { ...spec, edge: 'end' },
-    }))
+  for (const descriptor of INLINE_MARKS) {
+    for (const run of markRuns(state, descriptor.kind)) {
+      const spec: MarkerSpec = { kind: descriptor.kind, edge: 'start', from: run.from, to: run.to }
+      decorations.push(Decoration.widget(run.from, () => createMarker(editor, descriptor, run, 'start'), {
+        side: -1,
+        key: `${descriptor.kind}-start-${run.from}`,
+        marker: spec,
+      }))
+      decorations.push(Decoration.widget(run.to, () => createMarker(editor, descriptor, run, 'end'), {
+        side: 1,
+        key: `${descriptor.kind}-end-${run.to}`,
+        marker: { ...spec, edge: 'end' },
+      }))
+    }
   }
   return DecorationSet.create(state.doc, decorations)
 }
@@ -364,13 +382,17 @@ export function cancelMarkdownSourceEdit(editor: Editor): boolean {
   return true
 }
 
-export function removeBoldRange(editor: Editor, run: MarkRange): boolean {
-  const mark = editor.state.schema.marks[BOLD]
+export function removeMarkRange(editor: Editor, kind: InlineMarkKind, run: MarkRange): boolean {
+  const mark = editor.state.schema.marks[kind]
   if (!mark) return false
   const tr = editor.state.tr.removeMark(run.from, run.to, mark)
   if (!tr.docChanged) return false
   editor.view.dispatch(tr)
   return true
+}
+
+export function removeBoldRange(editor: Editor, run: MarkRange): boolean {
+  return removeMarkRange(editor, 'bold', run)
 }
 
 export function getMarkDecorations(editor: Editor): DecorationSet | null {

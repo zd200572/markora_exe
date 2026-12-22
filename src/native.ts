@@ -20,6 +20,22 @@ export interface Workspace {
   files: WorkspaceFile[]
 }
 
+export interface WorkspaceSearchMatch {
+  path: string
+  relativePath: string
+  title: string
+  line: number
+  column: number
+  preview: string
+}
+
+export interface WorkspaceSearchResult {
+  ok: boolean
+  matches: WorkspaceSearchMatch[]
+  truncated: boolean
+  error?: string
+}
+
 export interface DraftData {
   content: string
   path: string | null
@@ -387,6 +403,27 @@ export async function refreshNativeWorkspace(root: string): Promise<Workspace> {
   return invoke<Workspace>('refresh_workspace', { root })
 }
 
+export async function searchNativeWorkspace(
+  root: string,
+  query: string,
+  caseSensitive = false,
+  limit = 200,
+): Promise<WorkspaceSearchResult> {
+  const pywebview = (window as any).pywebview
+  if (pywebview?.api?.search_workspace) {
+    const res = await pywebview.api.search_workspace(root, query, caseSensitive, limit)
+    if (res && typeof res === 'object') {
+      return {
+        ok: Boolean(res.ok),
+        matches: Array.isArray(res.matches) ? res.matches : [],
+        truncated: Boolean(res.truncated),
+        error: typeof res.error === 'string' ? res.error : undefined,
+      }
+    }
+  }
+  return { ok: false, matches: [], truncated: false, error: '当前环境不支持工作区全文搜索' }
+}
+
 export async function readNativeWorkspaceDocument(path: string): Promise<OpenedDocument> {
   const pywebview = (window as any).pywebview
   if (pywebview?.api?.read_workspace_document) {
@@ -400,6 +437,78 @@ export async function readNativeWorkspaceDocument(path: string): Promise<OpenedD
   }
   if (!isTauri()) throw new Error('Not in desktop environment')
   return invoke<OpenedDocument>('read_workspace_document', { path })
+}
+
+export interface SaveImageResult {
+  ok: boolean
+  relativePath?: string
+  path?: string
+  error?: string
+}
+
+export async function savePastedImage(
+  documentPath: string | undefined,
+  filenameHint: string,
+  base64Data: string,
+): Promise<SaveImageResult> {
+  if (!documentPath) return { ok: false, error: 'UNSAVED_DOCUMENT' }
+  const pywebview = (window as any).pywebview
+  if (pywebview?.api?.save_pasted_image) {
+    try {
+      const result = await pywebview.api.save_pasted_image(documentPath, filenameHint, base64Data)
+      if (result && typeof result === 'object') {
+        return {
+          ok: Boolean(result.ok),
+          relativePath: typeof result.relativePath === 'string' ? result.relativePath : undefined,
+          path: typeof result.path === 'string' ? result.path : undefined,
+          error: typeof result.error === 'string' ? result.error : undefined,
+        }
+      }
+    } catch (e) {
+      return { ok: false, error: String(e) }
+    }
+  }
+  return { ok: false, error: 'UNSUPPORTED' }
+}
+
+export interface SnapshotMeta {
+  id: string
+  ts: number
+  chars: number
+  preview: string
+}
+
+export interface SnapshotDetail {
+  id: string
+  ts: number
+  chars: number
+  contents: string
+}
+
+export async function listDocumentSnapshots(documentPath: string): Promise<SnapshotMeta[]> {
+  const pywebview = (window as any).pywebview
+  if (pywebview?.api?.list_snapshots) {
+    try {
+      const res = await pywebview.api.list_snapshots(documentPath)
+      if (res && res.ok && Array.isArray(res.snapshots)) return res.snapshots
+    } catch (e) {
+      console.error('list_snapshots failed', e)
+    }
+  }
+  return []
+}
+
+export async function readDocumentSnapshot(documentPath: string, snapshotId: string): Promise<SnapshotDetail | null> {
+  const pywebview = (window as any).pywebview
+  if (pywebview?.api?.read_snapshot) {
+    try {
+      const res = await pywebview.api.read_snapshot(documentPath, snapshotId)
+      if (res && res.ok && res.snapshot) return res.snapshot as SnapshotDetail
+    } catch (e) {
+      console.error('read_snapshot failed', e)
+    }
+  }
+  return null
 }
 
 /** URL for the local image proxy, which only serves assets next to an opened document. */

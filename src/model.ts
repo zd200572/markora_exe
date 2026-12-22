@@ -150,6 +150,11 @@ export function getWordCount(markdown: string) {
   return latinWords + cjkCharacters
 }
 
+export function getReadingMinutes(wordCount: number) {
+  if (wordCount <= 0) return 0
+  return Math.max(1, Math.ceil(wordCount / 300))
+}
+
 export function displayDate(timestamp: number) {
   const date = new Date(timestamp)
   const today = new Date()

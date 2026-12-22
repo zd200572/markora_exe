@@ -97,15 +97,45 @@ describe('inline Markdown markers', () => {
     expect(markers()).toHaveLength(0)
   })
 
-  it('never shows markers inside inline code or code blocks', () => {
+  it('never shows bold markers inside inline code and shows nothing in code blocks', () => {
     const tick = String.fromCharCode(96)
     const inline = open('前面 ' + tick + '**code**' + tick + ' 后面')
     placeCursor(inline, textPosition(inline, '**code**') + 3)
-    expect(getVisibleMarkers(inline)).toHaveLength(0)
+    expect(getVisibleMarkers(inline).filter((m) => m.kind === 'bold')).toHaveLength(0)
+    expect(getVisibleMarkers(inline).filter((m) => m.kind === 'code')).toHaveLength(2)
+    expect(markers().map((m) => m.textContent)).toEqual([tick, tick])
 
     const block = open(tick + tick + tick + '\n**code**\n' + tick + tick + tick)
     placeCursor(block, textPosition(block, '**code**') + 3)
     expect(getVisibleMarkers(block)).toHaveLength(0)
+  })
+
+  it('shows and removes italic, strike, code, and highlight markers', () => {
+    const tick = String.fromCharCode(96)
+    const instance = open('前 *斜体* ~~删除~~ ' + tick + '代码' + tick + ' ==高亮== 后')
+
+    placeCursor(instance, textPosition(instance, '斜体') + 1)
+    expect(getVisibleMarkers(instance).map((m) => m.kind)).toEqual(['italic', 'italic'])
+    expect(markers().map((m) => m.textContent)).toEqual(['*', '*'])
+
+    placeCursor(instance, textPosition(instance, '删除') + 1)
+    expect(getVisibleMarkers(instance).map((m) => m.kind)).toEqual(['strike', 'strike'])
+    expect(markers().map((m) => m.textContent)).toEqual(['~~', '~~'])
+
+    placeCursor(instance, textPosition(instance, '代码') + 1)
+    expect(getVisibleMarkers(instance).map((m) => m.kind)).toEqual(['code', 'code'])
+    expect(markers().map((m) => m.textContent)).toEqual([tick, tick])
+
+    placeCursor(instance, textPosition(instance, '高亮') + 1)
+    expect(getVisibleMarkers(instance).map((m) => m.kind)).toEqual(['highlight', 'highlight'])
+    expect(markers().map((m) => m.textContent)).toEqual(['==', '=='])
+
+    // 点击高亮标记菜单应能取消高亮
+    markers()[0].click()
+    const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>('.md-mark-menu button'))
+    expect(buttons[0].textContent).toBe('取消高亮')
+    buttons[0].click()
+    expect(instance.getMarkdown()).not.toContain('==高亮==')
   })
 
   it('keeps overlapping italic and link marks when bold is removed', () => {

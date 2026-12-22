@@ -345,3 +345,175 @@ def test_cleanup_removes_only_stale_exports(tmp_path):
     assert not stale.exists()
     assert fresh.exists()
     assert other.exists()
+
+
+# ---------------------------------------------------------------- 粘贴图片落盘 ./assets/
+
+
+def test_save_pasted_image_writes_to_assets(app_env):
+    import base64
+
+    doc_dir = app_env / "notes"
+    doc_dir.mkdir()
+    doc = doc_dir / "post.md"
+    doc.write_text("# Post", encoding="utf-8")
+
+    api = m.DesktopAPI()
+    m.ASSET_SCOPE.allow_document(str(doc))
+    png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+    data_url = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+
+    res = api.save_pasted_image(str(doc), "clipboard.png", data_url)
+    assert res["ok"] is True
+    assert res["relativePath"].startswith("./assets/")
+    assert res["relativePath"].endswith(".png")
+    saved_file = doc_dir / res["relativePath"][2:]
+    assert saved_file.is_file()
+    assert saved_file.read_bytes() == png_bytes
+
+
+def test_save_pasted_image_rejects_unknown_or_traversal_document(app_env):
+    import base64
+
+    doc_dir = app_env / "notes"
+    doc_dir.mkdir()
+    doc = doc_dir / "post.md"
+    doc.write_text("# Post", encoding="utf-8")
+    payload = base64.b64encode(b"pngdata").decode("ascii")
+
+    api = m.DesktopAPI()
+    # 未授权文档
+    res_unknown = api.save_pasted_image(str(doc), "a.png", payload)
+    assert res_unknown["ok"] is False
+
+    # 越权文件名（即使传入 ../ 也会被 basename 清洗并受 assets 目录限制）
+    m.ASSET_SCOPE.allow_document(str(doc))
+    res = api.save_pasted_image(str(doc), "../../evil.png", payload)
+    assert res["ok"] is True
+    assert res["relativePath"].startswith("./assets/")
+    assert os.path.dirname(os.path.realpath(res["path"])) == os.path.realpath(str(doc_dir / "assets"))
+
+
+def test_save_pasted_image_prevents_overwrite_on_collision(app_env):
+    import base64
+
+    doc_dir = app_env / "notes"
+    doc_dir.mkdir()
+    doc = doc_dir / "post.md"
+    doc.write_text("# Post", encoding="utf-8")
+
+    api = m.DesktopAPI()
+    m.ASSET_SCOPE.allow_document(str(doc))
+    payload = base64.b64encode(b"identical-bytes").decode("ascii")
+
+    first = api.save_pasted_image(str(doc), "shot.png", payload)
+    second = api.save_pasted_image(str(doc), "shot.png", payload)
+    assert first["ok"] is True and second["ok"] is True
+    assert first["relativePath"] != second["relativePath"]
+    assert os.path.isfile(first["path"])
+    assert os.path.isfile(second["path"])
+
+
+def test_save_pasted_image_rejects_invalid_extension(app_env):
+    import base64
+
+    doc_dir = app_env / "notes"
+    doc_dir.mkdir()
+    doc = doc_dir / "post.md"
+    doc.write_text("# Post", encoding="utf-8")
+
+    api = m.DesktopAPI()
+    m.ASSET_SCOPE.allow_document(str(doc))
+    payload = base64.b64encode(b"not-an-image").decode("ascii")
+
+    assert api.save_pasted_image(str(doc), "malware.exe", payload)["ok"] is False
+    assert api.save_pasted_image(str(doc), "page.html", payload)["ok"] is False
+    assert api.save_pasted_image(str(doc), "a.png", "not-valid-base64!!!")["ok"] is False
+
+
+# ---------------------------------------------------------------- 工作区全文搜索
+
+
+def test_search_workspace_supports_chinese_and_multiple_encodings(app_env):
+    root = app_env / "ws"
+    (root / "docs").mkdir(parents=True)
+    (root / "utf8.md").write_bytes("第一行\n包含关键字的段落\n".encode("utf-8"))
+    (root / "docs" / "gbk.md").write_bytes("目录里的关键字文件\n".encode("gbk"))
+
+    api = m.DesktopAPI()
+    m.ASSET_SCOPE.allow_root(str(root))
+    res = api.search_workspace(str(root), "关键字")
+    assert res["ok"] is True
+    assert res["truncated"] is False
+    paths = sorted(item["relativePath"] for item in res["matches"])
+    assert paths == ["docs/gbk.md", "utf8.md"]
+    utf8_hit = next(item for item in res["matches"] if item["relativePath"] == "utf8.md")
+    assert utf8_hit["line"] == 2
+    assert "关键字" in utf8_hit["preview"]
+
+
+def test_search_workspace_case_sensitivity_and_skips_noise_dirs(app_env):
+    root = app_env / "ws"
+    (root / ".git").mkdir(parents=True)
+    (root / "node_modules").mkdir()
+    (root / "a.md").write_text("Alpha\nalpha\n", encoding="utf-8")
+    (root / ".git" / "ignored.md").write_text("Alpha inside git\n", encoding="utf-8")
+    (root / "node_modules" / "dep.md").write_text("Alpha inside node_modules\n", encoding="utf-8")
+
+    api = m.DesktopAPI()
+    m.ASSET_SCOPE.allow_root(str(root))
+
+    insensitive = api.search_workspace(str(root), "Alpha", case_sensitive=False)
+    assert [item["line"] for item in insensitive["matches"]] == [1, 2]
+
+    sensitive = api.search_workspace(str(root), "Alpha", case_sensitive=True)
+    assert [item["line"] for item in sensitive["matches"]] == [1]
+
+
+def test_search_workspace_requires_authorization_and_respects_limit(app_env):
+    root = app_env / "ws"
+    root.mkdir()
+    (root / "many.md").write_text("\n".join(f"hit line {i}" for i in range(10)), encoding="utf-8")
+
+    api = m.DesktopAPI()
+    denied = api.search_workspace(str(root), "hit")
+    assert denied["ok"] is False
+    assert denied["matches"] == []
+
+    m.ASSET_SCOPE.allow_root(str(root))
+    limited = api.search_workspace(str(root), "hit", limit=3)
+    assert limited["ok"] is True
+    assert len(limited["matches"]) == 3
+    assert limited["truncated"] is True
+
+
+# ---------------------------------------------------------------- 历史快照
+
+
+def test_save_markdown_records_and_prunes_snapshots(app_env):
+    api = m.DesktopAPI()
+    target = str(app_env / "journal.md")
+
+    # 首次新建不产生快照；之后每次内容变化保存都会记录保存前版本，并只保留最近 15 份
+    assert api.save_markdown(target, "journal", "v0", None, True)["ok"] is True
+    assert api.list_snapshots(target)["snapshots"] == []
+
+    for i in range(1, 18):
+        assert api.save_markdown(target, "journal", f"v{i}", None, True)["ok"] is True
+
+    listing = api.list_snapshots(target)
+    assert listing["ok"] is True
+    snaps = listing["snapshots"]
+    assert len(snaps) == m.SNAPSHOT_LIMIT
+
+    # 最新快照应为 v16（写入 v17 之前的磁盘内容）
+    newest = api.read_snapshot(target, snaps[0]["id"])
+    assert newest["ok"] is True
+    assert newest["snapshot"]["contents"] == "v16"
+
+    # 相同内容重复保存不应产生重复快照
+    assert api.save_markdown(target, "journal", "v17", None, True)["ok"] is True
+    assert [s["id"] for s in api.list_snapshots(target)["snapshots"]] == [s["id"] for s in snaps]
+
+    # 拒绝非法快照 ID
+    assert api.read_snapshot(target, "../evil")["ok"] is False

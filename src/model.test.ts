@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { classifyExternalChange, getOutline, getWordCount, isFileDirty, titleFromPath, type Note } from './model'
+import { classifyExternalChange, getOutline, getReadingMinutes, getWordCount, isFileDirty, titleFromPath, type Note } from './model'
 
 describe('getWordCount', () => {
   it('counts Latin words and CJK characters', () => {
@@ -8,6 +8,15 @@ describe('getWordCount', () => {
 
   it('does not count markdown punctuation', () => {
     expect(getWordCount('**bold** [link](https://example.com)')).toBe(5)
+  })
+})
+
+describe('getReadingMinutes', () => {
+  it('estimates reading time from word count', () => {
+    expect(getReadingMinutes(0)).toBe(0)
+    expect(getReadingMinutes(1)).toBe(1)
+    expect(getReadingMinutes(300)).toBe(1)
+    expect(getReadingMinutes(301)).toBe(2)
   })
 })
 
